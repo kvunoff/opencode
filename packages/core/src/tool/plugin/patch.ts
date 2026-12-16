@@ -3,7 +3,7 @@ export * as PatchTool from "./patch.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
 import { FileDiff } from "@opencode/schema/file-diff"
-import { Effect, Result, Schema } from "effect"
+import { Effect, Option, Result, Schema } from "effect"
 import { Bom } from "@opencode/util/bom"
 import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
@@ -11,6 +11,8 @@ import { Environment } from "../../environment/index.js"
 import { Formatter } from "../../formatter.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileAccess } from "../../file-access.js"
+import { Lsp } from "../../lsp.js"
+import { Diagnostic } from "../../lsp/diagnostic.js"
 import { Patch } from "@opencode/util/patch"
 import { Permission } from "../../permission.js"
 import DESCRIPTION from "../patch.txt"
@@ -55,6 +57,7 @@ export const Plugin = {
     const formatter = yield* Formatter.Service
     const permission = yield* Permission.Service
     const flags = yield* Flag.Service
+    const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
       .transform((editor) =>
@@ -282,16 +285,32 @@ export const Plugin = {
                 const target = change.type === "update" && change.moveTarget ? change.moveTarget : change.target
                 return patchFile(change, formatted.get(FileAccess.key(target)))
               })
+              let text = [
+                "Success. Updated the following files:",
+                ...files.map(
+                  (file) => `${file.status === "added" ? "A" : file.status === "deleted" ? "D" : "M"} ${file.file}`,
+                ),
+              ].join("\n")
+              const diagnostics: Record<string, readonly unknown[]> = {}
+              for (const change of prepared) {
+                if (change.type === "delete") continue
+                const target = change.type === "update" && change.moveTarget ? change.moveTarget : change.target
+                const issues = yield* Diagnostic.collect(lsp, {
+                  file: target.absolute,
+                  text: formatted.get(FileAccess.key(target)),
+                })
+                diagnostics[target.absolute] = issues
+                const block = Diagnostic.report(target.absolute, issues)
+                if (block) text += `\n\nLSP errors detected in ${target.resource}, please fix:\n${block}`
+              }
               return {
                 // The multi-file patch contract intentionally leaves structured output empty.
                 output: {},
-                content: [
-                  "Success. Updated the following files:",
-                  ...files.map(
-                    (file) => `${file.status === "added" ? "A" : file.status === "deleted" ? "D" : "M"} ${file.file}`,
-                  ),
-                ].join("\n"),
-                metadata: { files },
+                content: text,
+                metadata: {
+                  files,
+                  ...(Object.values(diagnostics).some((issues) => issues.length > 0) ? { diagnostics } : {}),
+                },
               }
             }).pipe(fileMutation.withLock(lockTargets), Effect.mapError(toolFailure("Unable to apply patch")))
           },

@@ -22,10 +22,23 @@ export interface Options {
   readonly initialization?: Record<string, unknown>
   readonly refresh?: "reopen" | "change"
   readonly timeoutMs?: number
+  readonly initializationTimeoutMs?: number
   readonly path: PlatformPath
   readonly language: (file: string) => string
   readonly readFile: (file: string) => Promise<string>
   readonly spawn: (input: SpawnInput) => Promise<Session>
+  readonly onStateChange?: () => void
+}
+
+export interface CheckOptions {
+  readonly text?: string
+  readonly timeoutMs?: number
+}
+
+export interface SyncResult {
+  readonly uri: string
+  readonly version: number
+  readonly changed: boolean
 }
 
 type Pending = {
@@ -38,9 +51,34 @@ type Waiter = {
   readonly resolve: (value: unknown[]) => void
   readonly reject: (error: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
+  readonly expectedVersion?: number
 }
 
 type Message = Record<string, unknown>
+
+type ServerCapabilities = {
+  readonly textDocumentSync?: number | { readonly openClose?: boolean; readonly change?: number }
+  readonly diagnosticProvider?: unknown
+  readonly [key: string]: unknown
+}
+
+type Registration = {
+  readonly id: string
+  readonly method: string
+  readonly registerOptions?: { readonly identifier?: string; readonly workspaceDiagnostics?: boolean }
+}
+
+const DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS = 5_000
+const DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS = 10_000
+const DIAGNOSTICS_REQUEST_TIMEOUT_MS = 3_000
+const INITIALIZE_TIMEOUT_MS = 45_000
+const SHUTDOWN_GRACE_MS = 300
+const RETRY_DELAY_MS = 100
+
+const FILE_CHANGE_CREATED = 1
+const FILE_CHANGE_CHANGED = 2
+const TEXT_DOCUMENT_SYNC_INCREMENTAL = 2
+const TEXT_DOCUMENT_SYNC_NONE = 0
 
 function record(value: unknown): Message | undefined {
   if (typeof value !== "object" || value === null) return undefined
@@ -72,7 +110,7 @@ function readFrames(state: { buffer: Buffer }, chunk: Buffer) {
     try {
       messages.push(JSON.parse(body))
     } catch {
-      // A truncated or non-JSON body is not worth throwing over: the next call will time out and say so.
+      // Ignore a malformed frame; the pending request will time out with a useful error.
     }
   }
 }
@@ -83,8 +121,78 @@ function isTransient(error: unknown) {
   return /content modified|server cancelled/i.test(error.message)
 }
 
-// One process per project root. The client speaks just enough JSON-RPC for diagnostics, definition,
-// references and hover, matching the tools OpenCode v2 otherwise lacks.
+function endPosition(text: string) {
+  const lines = text.split(/\r\n|\r|\n/)
+  return { line: lines.length - 1, character: lines.at(-1)?.length ?? 0 }
+}
+
+function configurationValue(settings: unknown, section?: string) {
+  if (!settings) return null
+  if (!section) return settings
+  const result = section.split(".").reduce<unknown>((current, key) => {
+    if (!current || typeof current !== "object" || !(key in current)) return undefined
+    return (current as Record<string, unknown>)[key]
+  }, settings)
+  return result ?? null
+}
+
+function normalizeDiagnostic(raw: unknown) {
+  const item = record(raw)
+  if (!item) return undefined
+  const range = record(item.range)
+  const start = record(range?.start)
+  const end = record(range?.end)
+  if (
+    !range ||
+    !start ||
+    !end ||
+    typeof start.line !== "number" ||
+    typeof start.character !== "number" ||
+    typeof end.line !== "number" ||
+    typeof end.character !== "number" ||
+    typeof item.message !== "string"
+  )
+    return undefined
+  const code =
+    typeof item.code === "string" || typeof item.code === "number"
+      ? item.code
+      : item.code && typeof item.code === "object" && typeof (item.code as Record<string, unknown>).value === "number"
+        ? ((item.code as Record<string, unknown>).value as number)
+        : undefined
+  return {
+    range: {
+      start: { line: start.line, character: start.character },
+      end: { line: end.line, character: end.character },
+    },
+    ...(typeof item.severity === "number" ? { severity: item.severity } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(typeof item.source === "string" ? { source: item.source } : {}),
+    message: item.message,
+  }
+}
+
+function normalizeDiagnostics(items: unknown) {
+  if (!Array.isArray(items)) return []
+  return items.flatMap((item) => {
+    const normalized = normalizeDiagnostic(item)
+    return normalized ? [normalized] : []
+  })
+}
+
+function dedupeDiagnostics(items: unknown[]) {
+  const seen = new Set<string>()
+  return items.filter((item) => {
+    const key = JSON.stringify(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/**
+ * One language-server process for a root and server definition. The client owns the stdio JSON-RPC connection,
+ * document synchronization, push and pull diagnostics, and request/response lifecycles.
+ */
 export class Client {
   readonly command: readonly string[]
   readonly root: string
@@ -94,20 +202,29 @@ export class Client {
   private readonly initializationOptions?: Record<string, unknown>
   private readonly refresh: "reopen" | "change"
   private readonly timeoutMs: number
+  private readonly initializationTimeoutMs: number
   private readonly readFile: (file: string) => Promise<string>
   private readonly spawn: (input: SpawnInput) => Promise<Session>
+  private readonly onStateChange?: () => void
   private session: Session | null = null
   private readonly state = { buffer: Buffer.alloc(0) }
   private nextId = 1
   private readonly pending = new Map<number, Pending>()
-  private readonly diagnostics = new Map<string, unknown[]>()
-  private readonly versions = new Map<string, number>()
+  private readonly pushDiagnostics = new Map<string, unknown[]>()
+  private readonly pullDiagnostics = new Map<string, unknown[]>()
+  private readonly published = new Map<string, { at: number; version?: number }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
-  private readonly opened = new Set<string>()
+  private readonly opened = new Map<string, { version: number; text: string }>()
+  private readonly registrations = new Map<string, Registration>()
+  private readonly registrationListeners = new Set<() => void>()
+  private readonly diagnosticListeners = new Set<(input: { path: string }) => void>()
   private stderr = ""
   private initializing: Promise<void> | undefined
+  private initialized = false
   private pull = false
+  private syncKind: number | undefined
   private dead = false
+  private disposed = false
   private retired = false
   private active = 0
 
@@ -117,11 +234,21 @@ export class Client {
     this.path = options.path
     this.env = options.env ?? {}
     this.initializationOptions = options.initialization
-    this.refresh = options.refresh ?? "reopen"
+    this.refresh = options.refresh ?? "change"
     this.timeoutMs = options.timeoutMs ?? 30_000
+    this.initializationTimeoutMs = options.initializationTimeoutMs ?? INITIALIZE_TIMEOUT_MS
     this.language = options.language
     this.readFile = options.readFile
     this.spawn = options.spawn
+    this.onStateChange = options.onStateChange
+  }
+
+  private notifyState() {
+    try {
+      this.onStateChange?.()
+    } catch {
+      // Status listeners must never interfere with the language server lifecycle.
+    }
   }
 
   get running() {
@@ -156,6 +283,7 @@ export class Client {
         if (!handle || this.session !== handle) return
         this.session = null
         this.fail(new Error(`language server exited. ${this.stderrTail()}`))
+        this.notifyState()
       },
     })
     if (this.dead || this.retired) {
@@ -168,25 +296,30 @@ export class Client {
     }
     handle = session
     this.session = session
+    this.notifyState()
     return session
   }
 
   dispose() {
+    if (this.disposed) return
+    this.disposed = true
     this.dead = true
     const session = this.session
-    if (!session) {
-      this.fail(new Error("language server disposed"))
-      return
-    }
-    try {
-      this.write({ jsonrpc: "2.0", id: this.nextId++, method: "shutdown", params: null })
-      this.write({ jsonrpc: "2.0", method: "exit", params: null })
-    } catch {
-      // The server may already be gone; killing below covers it.
+    if (session) {
+      try {
+        this.write({ jsonrpc: "2.0", id: this.nextId++, method: "shutdown", params: null })
+        this.write({ jsonrpc: "2.0", method: "exit", params: null })
+      } catch {
+        // The server may already be gone; killing below covers it.
+      }
     }
     this.session = null
-    this.fail(new Error("language server disposed"))
-    setTimeout(() => session.kill(), 300).unref()
+    this.fail(new Error("language server disposed"), { keepDead: true })
+    if (session) {
+      this.notifyState()
+      const timer = setTimeout(() => session.kill(), SHUTDOWN_GRACE_MS)
+      ;(timer as { unref?: () => void }).unref?.()
+    }
   }
 
   retire() {
@@ -211,32 +344,55 @@ export class Client {
   }
 
   private initializeSession() {
+    if (this.initialized) return Promise.resolve()
     if (this.initializing) return this.initializing
     this.initializing = (async () => {
       try {
         await this.start()
         const rootUri = this.uri(this.root)
-        const result = await this.send("initialize", {
-          processId: process.pid,
-          rootUri,
-          ...(this.initializationOptions ? { initializationOptions: this.initializationOptions } : {}),
-          workspaceFolders: [{ uri: rootUri, name: this.path.basename(this.root) }],
-          capabilities: {
-            workspace: { configuration: true, workspaceFolders: true },
-            window: { workDoneProgress: true },
-            textDocument: {
-              synchronization: {},
-              publishDiagnostics: {},
-              definition: {},
-              references: {},
-              hover: {},
+        const result = await this.send(
+          "initialize",
+          {
+            processId: typeof process === "undefined" ? 0 : process.pid,
+            rootUri,
+            ...(this.initializationOptions ? { initializationOptions: this.initializationOptions } : {}),
+            workspaceFolders: [{ uri: rootUri, name: this.path.basename(this.root) }],
+            capabilities: {
+              window: { workDoneProgress: true },
+              workspace: {
+                configuration: true,
+                workspaceFolders: true,
+                didChangeWatchedFiles: { dynamicRegistration: true },
+                diagnostics: { refreshSupport: false },
+              },
+              textDocument: {
+                synchronization: { didOpen: true, didChange: true, didClose: true },
+                publishDiagnostics: { versionSupport: true },
+                diagnostic: { dynamicRegistration: true, relatedDocumentSupport: true },
+                definition: {},
+                references: {},
+                hover: {},
+                documentSymbol: {},
+                implementation: {},
+                callHierarchy: {},
+              },
             },
           },
-        })
-        this.pull = Boolean(record(record(result)?.capabilities)?.diagnosticProvider)
+          this.initializationTimeoutMs,
+        )
+        const capabilities = record(record(result)?.capabilities) as ServerCapabilities | undefined
+        this.pull = Boolean(capabilities?.diagnosticProvider)
+        this.syncKind = getSyncKind(capabilities)
+        this.initialized = true
         this.notify({ jsonrpc: "2.0", method: "initialized", params: {} })
+        if (this.initializationOptions) {
+          this.notify({
+            jsonrpc: "2.0",
+            method: "workspace/didChangeConfiguration",
+            params: { settings: this.initializationOptions },
+          })
+        }
       } catch (error) {
-        this.dead = true
         this.dispose()
         throw error
       }
@@ -244,28 +400,86 @@ export class Client {
     return this.initializing
   }
 
-  check(file: string, timeoutMs = this.timeoutMs) {
-    return this.use(() => this.checkFile(file, timeoutMs))
+  check(file: string, options?: CheckOptions) {
+    return this.use(() => this.checkFile(file, options))
   }
 
-  private async checkFile(file: string, timeoutMs: number) {
+  private async checkFile(file: string, options?: CheckOptions) {
     await this.initializeSession()
     const uri = this.uri(file)
-    if (this.pull) {
-      await this.sync(file)
-      return this.pollDiagnostics(uri, timeoutMs)
+    const timeoutMs =
+      options?.timeoutMs ??
+      (this.pull ? DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS : DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS)
+    const text = options?.text ?? (await this.readFile(file))
+    const open = this.opened.get(uri)
+    const changed = !open || open.text !== text
+
+    if (this.pull || this.documentPullSupported()) {
+      await this.syncDocument(file, text)
+      const pull = await this.pullDocumentDiagnostics(uri, timeoutMs)
+      this.pullDiagnostics.set(uri, pull)
+      return dedupeDiagnostics(pull)
     }
-    const wait = this.waitForDiagnostics(uri, timeoutMs, { fresh: true })
-    await this.sync(file)
-    return wait
+
+    if (!changed && this.pushDiagnostics.has(uri)) {
+      return dedupeDiagnostics(this.pushDiagnostics.get(uri) ?? [])
+    }
+
+    const expectedVersion = this.expectedVersion(uri, changed)
+    const wait = this.waitForDiagnostics(uri, timeoutMs, expectedVersion)
+    try {
+      const synced = await this.syncDocument(file, text)
+      if (!synced.changed && this.pushDiagnostics.has(uri)) {
+        this.removeWatcher(uri, wait.waiter)
+        wait.waiter.timer && clearTimeout(wait.waiter.timer)
+        return dedupeDiagnostics(this.pushDiagnostics.get(uri) ?? [])
+      }
+      const diagnostics = await wait.promise
+      return dedupeDiagnostics(diagnostics)
+    } catch (error) {
+      clearTimeout(wait.waiter.timer)
+      this.removeWaiter(uri, wait.waiter)
+      throw error
+    }
   }
 
-  position(file: string, line: number, character: number) {
-    return this.use(() => this.positionFile(file, line, character))
+  private expectedVersion(uri: string, changed: boolean) {
+    const open = this.opened.get(uri)
+    if (!open) return 1
+    if (!changed) return open.version
+    if (this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE) return 1
+    return open.version + 1
   }
 
-  private async positionFile(file: string, line: number, character: number) {
-    await this.sync(file)
+  private documentPullSupported() {
+    for (const registration of this.registrations.values()) {
+      if (
+        registration.method === "textDocument/diagnostic" &&
+        registration.registerOptions?.workspaceDiagnostics !== true
+      )
+        return true
+    }
+    return false
+  }
+
+  position(file: string, line: number, character: number, text?: string) {
+    return this.use(() => this.positionFile(file, line, character, text))
+  }
+
+  sync(file: string, text?: string) {
+    return this.use(async () => {
+      await this.initializeSession()
+      return this.syncDocument(file, text)
+    })
+  }
+
+  documentUri(file: string) {
+    return this.uri(file)
+  }
+
+  private async positionFile(file: string, line: number, character: number, text?: string) {
+    await this.initializeSession()
+    await this.syncDocument(file, text)
     return {
       textDocument: { uri: this.uri(file) },
       position: { line: line - 1, character: character - 1 },
@@ -288,6 +502,7 @@ export class Client {
         this.pending.delete(id)
         reject(new Error(`${method} timed out after ${timeoutMs}ms`))
       }, timeoutMs)
+      ;(timer as { unref?: () => void }).unref?.()
       this.pending.set(id, { resolve, reject, timer })
       try {
         this.write({ jsonrpc: "2.0", id, method, params })
@@ -308,8 +523,8 @@ export class Client {
     this.write(message)
   }
 
-  private fail(error: Error) {
-    this.dead = true
+  private fail(error: Error, options?: { keepDead?: boolean }) {
+    if (!options?.keepDead) this.dead = true
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)
       pending.reject(error)
@@ -349,33 +564,21 @@ export class Client {
     if (set.size === 0) this.waiters.delete(uri)
   }
 
+  private removeWatcher(uri: string, waiter: Waiter) {
+    this.removeWaiter(uri, waiter)
+  }
+
   private handle(value: unknown) {
     const message = record(value)
     if (!message) return
     if (typeof message.method === "string") {
       if (message.method === "textDocument/publishDiagnostics") {
-        const params = record(message.params)
-        const uri = params?.uri
-        if (typeof uri !== "string") return
-        const diagnostics = Array.isArray(params?.diagnostics) ? params.diagnostics : []
-        this.diagnostics.set(uri, diagnostics)
-        const waiters = this.waiters.get(uri)
-        if (waiters) {
-          this.waiters.delete(uri)
-          for (const waiter of waiters) {
-            clearTimeout(waiter.timer)
-            waiter.resolve(diagnostics)
-          }
-        }
+        this.handlePublishDiagnostics(message.params)
         return
       }
       if (message.id !== undefined) {
-        const params = record(message.params)
-        const result =
-          message.method === "workspace/configuration" && Array.isArray(params?.items)
-            ? params.items.map(() => null)
-            : null
-        this.notify({ jsonrpc: "2.0", id: message.id, result })
+        this.handleServerRequest(message)
+        return
       }
       return
     }
@@ -394,80 +597,240 @@ export class Client {
     pending.resolve(message.result)
   }
 
-  private async open(file: string) {
-    await this.initializeSession()
-    const uri = this.uri(file)
-    if (this.opened.has(uri)) return uri
-    const text = await this.readFile(file)
-    if (this.opened.has(uri)) return uri
-    this.notify({
-      jsonrpc: "2.0",
-      method: "textDocument/didOpen",
-      params: {
-        textDocument: { uri, languageId: this.language(file), version: 1, text },
-      },
-    })
-    this.opened.add(uri)
-    this.versions.set(uri, 1)
-    return uri
+  private handlePublishDiagnostics(raw: unknown) {
+    const params = record(raw)
+    const uri = params?.uri
+    if (typeof uri !== "string") return
+    const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
+    const version = typeof params?.version === "number" ? params.version : undefined
+    this.pushDiagnostics.set(uri, diagnostics)
+    this.published.set(uri, { at: Date.now(), ...(version !== undefined ? { version } : {}) })
+    const waiters = this.waiters.get(uri)
+    if (waiters) {
+      for (const waiter of [...waiters]) {
+        if (
+          version !== undefined &&
+          waiter.expectedVersion !== undefined &&
+          version === waiter.expectedVersion
+        ) {
+          this.removeWaiter(uri, waiter)
+          clearTimeout(waiter.timer)
+          waiter.resolve(diagnostics)
+          continue
+        }
+        if (version === undefined || waiter.expectedVersion === undefined) {
+          this.removeWaiter(uri, waiter)
+          clearTimeout(waiter.timer)
+          waiter.resolve(diagnostics)
+        }
+      }
+    }
+    for (const listener of this.diagnosticListeners) listener({ path: uri })
   }
 
-  private async sync(file: string) {
+  private handleServerRequest(message: Message) {
+    const method = String(message.method)
+    const params = record(message.params)
+    let result: unknown = null
+    if (method === "workspace/configuration") {
+      const items = Array.isArray(params?.items) ? params.items : []
+      result = items.map((item) => configurationValue(this.initializationOptions, record(item)?.section as string | undefined))
+    } else if (method === "workspace/workspaceFolders") {
+      const rootUri = this.uri(this.root)
+      result = [{ uri: rootUri, name: this.path.basename(this.root) }]
+    } else if (method === "window/workDoneProgress/create") {
+      result = null
+    } else if (method === "client/registerCapability") {
+      const registrations = Array.isArray(params?.registrations) ? params.registrations : []
+      for (const raw of registrations) {
+        const registration = record(raw)
+        if (!registration || typeof registration.id !== "string" || typeof registration.method !== "string") continue
+        const registerOptions = record(registration.registerOptions)
+        this.registrations.set(registration.id, {
+          id: registration.id,
+          method: registration.method,
+          ...(registerOptions
+            ? {
+                registerOptions: {
+                  ...(typeof registerOptions.identifier === "string"
+                    ? { identifier: registerOptions.identifier }
+                    : {}),
+                  ...(typeof registerOptions.workspaceDiagnostics === "boolean"
+                    ? { workspaceDiagnostics: registerOptions.workspaceDiagnostics }
+                    : {}),
+                },
+              }
+            : {}),
+        })
+      }
+      for (const listener of this.registrationListeners) listener()
+      result = null
+    } else if (method === "client/unregisterCapability") {
+      const unregistrations = Array.isArray(params?.unregisterations)
+        ? params.unregisterations
+        : Array.isArray(params?.unregistrations)
+          ? params.unregistrations
+          : []
+      for (const raw of unregistrations) {
+        const item = record(raw)
+        if (item && typeof item.id === "string") this.registrations.delete(item.id)
+      }
+      for (const listener of this.registrationListeners) listener()
+      result = null
+    } else if (method === "workspace/diagnostic/refresh") {
+      result = null
+    } else if (method === "workspace/applyEdit") {
+      result = { applied: false, failureReason: "OpenCode does not apply server workspace edits" }
+    }
+    try {
+      this.notify({ jsonrpc: "2.0", id: message.id, result })
+    } catch {
+      // The server may have exited while handling its request.
+    }
+  }
+
+  private async syncDocument(file: string, text?: string): Promise<SyncResult> {
     const uri = this.uri(file)
-    if (!this.opened.has(uri)) return this.open(file)
-    if (this.refresh === "change") {
-      const version = (this.versions.get(uri) ?? 1) + 1
-      const text = await this.readFile(file)
-      this.versions.set(uri, version)
+    const desired = text ?? (await this.readFile(file))
+    const open = this.opened.get(uri)
+
+    if (!open) {
+      this.pushDiagnostics.delete(uri)
+      this.pullDiagnostics.delete(uri)
+      this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
       this.notify({
         jsonrpc: "2.0",
-        method: "textDocument/didChange",
+        method: "textDocument/didOpen",
         params: {
-          textDocument: { uri, version },
-          contentChanges: [{ text }],
+          textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
         },
       })
-      return uri
+      this.opened.set(uri, { version: 1, text: desired })
+      return { uri, version: 1, changed: true }
     }
-    this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
-    this.opened.delete(uri)
-    this.diagnostics.delete(uri)
-    return this.open(file)
+
+    if (open.text === desired) return { uri, version: open.version, changed: false }
+
+    const reopen = this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE
+    if (reopen) {
+      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
+      this.opened.delete(uri)
+      this.pushDiagnostics.delete(uri)
+      this.pullDiagnostics.delete(uri)
+      return this.syncDocument(file, desired)
+    }
+
+    const version = open.version + 1
+    this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
+    this.notify({
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: {
+        textDocument: { uri, version },
+        contentChanges:
+          this.syncKind === TEXT_DOCUMENT_SYNC_INCREMENTAL
+            ? [{ range: { start: { line: 0, character: 0 }, end: endPosition(open.text) }, text: desired }]
+            : [{ text: desired }],
+      },
+    })
+    this.opened.set(uri, { version, text: desired })
+    return { uri, version, changed: true }
   }
 
-  private async pollDiagnostics(uri: string, timeoutMs: number) {
+  private sendWatchedFile(uri: string, type: number) {
+    try {
+      this.notify({
+        jsonrpc: "2.0",
+        method: "workspace/didChangeWatchedFiles",
+        params: { changes: [{ uri, type }] },
+      })
+    } catch {
+      // A server that does not watch files ignores this notification.
+    }
+  }
+
+  private waitForDiagnostics(uri: string, timeoutMs: number, expectedVersion?: number) {
+    const waiter: Waiter = {
+      resolve: () => {},
+      reject: () => {},
+      expectedVersion,
+      timer: undefined as unknown as ReturnType<typeof setTimeout>,
+    }
+    const promise = new Promise<unknown[]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.removeWaiter(uri, waiter)
+        reject(new Error(`No diagnostics from language server within ${timeoutMs}ms`))
+      }, timeoutMs)
+      ;(timer as { unref?: () => void }).unref?.()
+      Object.assign(waiter, { resolve, reject, timer })
+      this.addWaiter(uri, waiter)
+    })
+    return { promise, waiter, timer: waiter.timer }
+  }
+
+  private async pullDocumentDiagnostics(uri: string, timeoutMs: number) {
     const deadline = Date.now() + timeoutMs
+    const identifiers = [
+      ...new Set(
+        [...this.registrations.values()]
+          .filter(
+            (registration) =>
+              registration.method === "textDocument/diagnostic" &&
+              registration.registerOptions?.workspaceDiagnostics !== true,
+          )
+          .flatMap((registration) => (registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [])),
+      ),
+    ]
+    const requests: Promise<unknown>[] = [this.requestPullDocument(uri, deadline)]
+    for (const identifier of identifiers) requests.push(this.requestPullDocument(uri, deadline, identifier))
+    const settled = await Promise.allSettled(requests)
+    const successes = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === "fulfilled")
+    if (successes.length > 0) {
+      return dedupeDiagnostics(successes.flatMap((item) => normalizeDiagnostics(record(item.value)?.items)))
+    }
+    const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")
+    throw failure?.reason ?? new Error("Language server did not return diagnostics")
+  }
+
+  private async requestPullDocument(uri: string, deadline: number, identifier?: string) {
     for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error(`No diagnostics from language server within timeout`)
+      const requestTimeout = Math.min(DIAGNOSTICS_REQUEST_TIMEOUT_MS, remaining)
       try {
         const result = await this.send(
           "textDocument/diagnostic",
-          { textDocument: { uri } },
-          Math.max(1000, deadline - Date.now()),
+          {
+            ...(identifier ? { identifier } : {}),
+            textDocument: { uri },
+          },
+          requestTimeout,
         )
-        const items = record(result)?.items
-        if (!Array.isArray(items)) throw new Error("language server returned an invalid diagnostic report")
-        return items
+        const report = record(result)
+        if (!report || !Array.isArray(report.items)) {
+          throw new Error("Language server returned an invalid diagnostic report")
+        }
+        return result
       } catch (error) {
         if (!isTransient(error)) throw error
-        const remaining = deadline - Date.now()
-        if (remaining <= 0) throw error
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)))
+        const wait = Math.min(RETRY_DELAY_MS, Math.max(0, deadline - Date.now()))
+        if (wait <= 0) throw error
+        await new Promise((resolve) => setTimeout(resolve, wait))
       }
     }
   }
 
-  private waitForDiagnostics(uri: string, timeoutMs: number, options: { fresh?: boolean } = {}) {
-    if (!options.fresh && this.diagnostics.has(uri)) return Promise.resolve(this.diagnostics.get(uri) ?? [])
-    return new Promise<unknown[]>((resolve, reject) => {
-      const waiter: Waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          this.removeWaiter(uri, waiter)
-          reject(new Error(`No diagnostics from language server within ${timeoutMs}ms`))
-        }, timeoutMs),
-      }
-      this.addWaiter(uri, waiter)
-    })
+  async shutdown() {
+    this.dispose()
   }
 }
+
+function getSyncKind(capabilities?: ServerCapabilities) {
+  if (!capabilities) return undefined
+  const sync = capabilities.textDocumentSync
+  if (typeof sync === "number") return sync
+  if (sync && typeof sync === "object") return sync.change ?? 1
+  return undefined
+}
+
+export { normalizeDiagnostic, normalizeDiagnostics, dedupeDiagnostics }

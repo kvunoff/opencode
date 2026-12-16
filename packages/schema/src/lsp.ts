@@ -7,11 +7,17 @@ export const Server = Schema.Struct({
   name: Schema.String,
   command: Schema.String.pipe(Schema.Array),
   extensions: Schema.String.pipe(Schema.Array).pipe(optional),
+  /** Files whose presence selects the nearest ancestor directory as the server root. */
   markers: Schema.String.pipe(Schema.Array).pipe(optional),
+  /** Markers that exclude a file from this server, such as `deno.json` for TypeScript. */
+  excludeMarkers: Schema.String.pipe(Schema.Array).pipe(optional),
+  /** When true, a server without a matching marker is not used. */
+  strict: Schema.Boolean.pipe(optional),
   languageIds: Schema.Record(Schema.String, Schema.String).pipe(optional),
   env: Schema.Record(Schema.String, Schema.String).pipe(optional),
   initialization: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
   refresh: Schema.Literals(["reopen", "change"]).pipe(optional),
+  timeoutMs: Schema.Number.pipe(optional),
 }).annotate({ identifier: "LSP.Server" })
 export interface Server extends Schema.Schema.Type<typeof Server> {}
 
@@ -56,6 +62,8 @@ export interface Status extends Schema.Schema.Type<typeof Status> {}
 
 export const DiagnosticsInput = Schema.Struct({
   file: Schema.String,
+  /** Use this document text instead of reading the file, for example before writing or after formatting. */
+  text: Schema.String.pipe(optional),
   timeoutMs: Schema.Number.pipe(optional),
 }).annotate({ identifier: "LSP.DiagnosticsInput" })
 export interface DiagnosticsInput extends Schema.Schema.Type<typeof DiagnosticsInput> {}

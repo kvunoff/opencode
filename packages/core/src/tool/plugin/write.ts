@@ -8,9 +8,11 @@ export * as WriteTool from "./write.js"
 
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { FileWrite } from "../../file-write.js"
 import { Flag } from "../../flag.js"
+import { Lsp } from "../../lsp.js"
+import { Diagnostic } from "../../lsp/diagnostic.js"
 
 export const name = "write"
 
@@ -28,13 +30,13 @@ export type Output = typeof Output.Type
 /** Deferred write UX integrations remain visible at the model-facing seam. */
 // TODO: Publish watcher/file-edit events after watcher integration exists.
 // TODO: Add snapshots / undo after design exists.
-// TODO: Add LSP notification and diagnostics after LSP runtime exists.
 
 export const Plugin = {
   id: "opencode.tool.write",
   effect: Effect.fn("WriteTool.Plugin")(function* (ctx: Context) {
     const fileWrite = yield* FileWrite.Service
     const flags = yield* Flag.Service
+    const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
       .transform((editor) =>
@@ -55,12 +57,17 @@ export const Plugin = {
           input: Input,
           output: Output,
           execute: (input, context) =>
-            fileWrite.write(input, context).pipe(
-              Effect.map((written) => ({
-                output: `${written.existed ? "Wrote" : "Created"} file successfully: ${written.resource}`,
-              })),
-              Effect.mapError((error) => new ToolFailure({ message: `Unable to write ${input.path}`, error })),
-            ),
+            Effect.gen(function* () {
+              const written = yield* fileWrite.write(input, context)
+              let output = `${written.existed ? "Wrote" : "Created"} file successfully: ${written.resource}`
+              const issues = yield* Diagnostic.collect(lsp, { file: written.target })
+              const block = Diagnostic.report(written.target, issues)
+              if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
+              return {
+                output,
+                ...(issues.length > 0 ? { metadata: { diagnostics: issues } } : {}),
+              }
+            }).pipe(Effect.mapError((error) => new ToolFailure({ message: `Unable to write ${input.path}`, error }))),
         }),
       )
       .pipe(Effect.orDie)

@@ -4,6 +4,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import type { Entry } from "@opencode/schema/config"
 import { Effect } from "effect"
 import { Config } from "../../config.js"
+import type { Lsp as Schema } from "@opencode/schema/lsp"
 import { Lsp } from "../../lsp.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
 
@@ -15,10 +16,11 @@ export const Plugin = define({
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, lsp.reload())
 
     yield* lsp.transform((editor) => {
-      const configured = resolve(loaded.entries)
+      const configured = resolveLspConfig(loaded.entries)
+      // LSP is disabled by default; leave plugin-registered servers alone when unset.
       if (configured === undefined || configured === true) return
       if (configured === false) {
-        for (const server of editor.list()) editor.remove(server.name)
+        for (const server of [...editor.list()]) editor.remove(server.name)
         return
       }
 
@@ -27,13 +29,23 @@ export const Plugin = define({
           editor.remove(name)
           continue
         }
-        editor.set({
+        const existing = editor.get(name)
+        const server: Schema.Server = {
           name,
-          command: entry.command,
-          extensions: entry.extensions ?? [],
-          ...(entry.env ? { env: entry.env } : {}),
-          ...(entry.initialization ? { initialization: entry.initialization } : {}),
-        })
+          command: [...entry.command],
+          extensions: entry.extensions ?? existing?.extensions ?? [],
+          ...(existing?.markers ? { markers: existing.markers } : {}),
+          ...(existing?.excludeMarkers ? { excludeMarkers: existing.excludeMarkers } : {}),
+          ...(existing?.strict ? { strict: existing.strict } : {}),
+          ...(existing?.languageIds ? { languageIds: existing.languageIds } : {}),
+          ...(existing?.refresh ? { refresh: existing.refresh } : {}),
+          ...(existing?.timeoutMs !== undefined ? { timeoutMs: existing.timeoutMs } : {}),
+          ...(existing?.env || entry.env ? { env: { ...existing?.env, ...entry.env } } : {}),
+          ...(entry.initialization ?? existing?.initialization
+            ? { initialization: entry.initialization ?? existing?.initialization }
+            : {}),
+        }
+        editor.set(server)
       }
     })
   }),
@@ -47,8 +59,8 @@ type EntryValue = {
   initialization?: Record<string, unknown>
 }
 
-// Same merge rules as formatter: later documents win, a boolean resets, an object merges named servers.
-function resolve(entries: readonly Entry[]) {
+/** Resolve LSP config across documents: later documents win, a boolean resets, objects merge by server name. */
+export function resolveLspConfig(entries: readonly Entry[]) {
   return entries.reduce<boolean | Record<string, EntryValue> | undefined>((result, entry) => {
     if (entry.type !== "document" || entry.info.lsp === undefined) return result
     if (typeof entry.info.lsp === "boolean") return entry.info.lsp

@@ -119,6 +119,7 @@ currently use these actions and resources:
 | `question`           | `*`                                                                         |
 | `webfetch`           | Requested URL                                                               |
 | `websearch`          | Search query                                                                |
+| `lsp`                | `*`; the request metadata carries the operation, file, and position         |
 | `generate_image` | Selected image model as `providerID/modelID`, plus `#variant` when set |
 | `external_directory` | Canonical external directory boundary, normally ending in `/*`              |
 | `<server>_<tool>`    | `*` for an MCP tool; both names keep letters, digits, `_` and `-`, and any other character becomes `_` |
@@ -140,7 +141,7 @@ For example, allow one skill and deny all other skills:
 }
 ```
 
-`doom_loop` and `lsp` are not current V2 Core permission actions.
+`doom_loop` is not a current V2 Core permission action.
 
 ## Directories
 

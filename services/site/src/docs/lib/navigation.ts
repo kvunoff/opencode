@@ -74,6 +74,7 @@ export const docsSections: DocsSection[] = [
           { title: "Snapshots", slug: "snapshots" },
           { title: "Compaction", slug: "compaction" },
           { title: "Formatters", slug: "formatters" },
+          { title: "LSP", slug: "lsp" },
           { title: "References", slug: "references" },
           { title: "Attachments", slug: "attachments" },
           { title: "Tools", slug: "tools" },

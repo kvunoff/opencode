@@ -8,12 +8,14 @@ export * as EditTool from "./edit.js"
 
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileWrite } from "../../file-write.js"
 import { Permission } from "../../permission.js"
+import { Lsp } from "../../lsp.js"
+import { Diagnostic } from "../../lsp/diagnostic.js"
 import { fileDiff } from "./file-diff.js"
 
 export const name = "edit"
@@ -271,7 +273,6 @@ const countBefore = (positions: number[], offset: number) => {
 /** Deferred edit behavior and UX integrations remain visible at the model-facing seam. */
 // TODO: Publish watcher/file-edit events after watcher integration exists.
 // TODO: Add snapshots / undo after design exists.
-// TODO: Add LSP notification and diagnostics after LSP runtime exists.
 
 export const Plugin = {
   id: "opencode.tool.edit",
@@ -280,6 +281,7 @@ export const Plugin = {
     const fileWrite = yield* FileWrite.Service
     const permission = yield* Permission.Service
     const flags = yield* Flag.Service
+    const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
       .transform((editor) =>
@@ -380,9 +382,13 @@ export const Plugin = {
                 preview && result.resource === target.resource && formatted === replaced
                   ? preview
                   : fileDiff(result.resource, source, formatted)
+              const issues = yield* Diagnostic.collect(lsp, { file: target.absolute, text: formatted })
+              const block = Diagnostic.report(target.absolute, issues)
+              let output = `Edited ${result.resource} (${replacements} replacement${replacements === 1 ? "" : "s"})`
+              if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
               return {
-                output: `Edited ${result.resource} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
-                metadata: { files: [diff] },
+                output,
+                metadata: { files: [diff], ...(issues.length > 0 ? { diagnostics: issues } : {}) },
               }
             }).pipe(fileMutation.withLock([input.path]), Effect.mapError(toolFailure(`Unable to edit ${input.path}`)))
           },

@@ -3,7 +3,7 @@ export * as ReadTool from "./read.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { dirname, extname, isAbsolute, join, relative } from "path"
 import { ToolFailure } from "@opencode/ai/effect"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Flag } from "../../flag.js"
 import { FileAccess } from "../../file-access.js"
@@ -14,6 +14,8 @@ import { AbsolutePath } from "../../schema.js"
 import { Skill } from "../../skill.js"
 import { ReadToolFileSystem } from "../read-filesystem.js"
 import { Environment } from "../../environment/index.js"
+import { Lsp } from "../../lsp.js"
+import { Diagnostic } from "../../lsp/diagnostic.js"
 
 export const name = "read"
 const LocationInput = Schema.Struct({
@@ -53,6 +55,8 @@ export const Plugin = {
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const flags = yield* Flag.Service
     const discovery = yield* InstructionDiscovery.Service
+    const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
+    const scope = yield* Effect.scope
 
     yield* ctx.tool
       .transform((editor) =>
@@ -171,6 +175,9 @@ export const Plugin = {
                   Effect.catch(() => Effect.void),
                   Effect.catchDefect(() => Effect.void),
                 )
+              if (lsp && result.content.type === "text") {
+                yield* Effect.forkIn(scope)(Diagnostic.touch(lsp, result.target.absolute))
+              }
               return { output: result.content, path: result.path }
             }).pipe(
               Effect.flatMap((result) => {

@@ -1,7 +1,22 @@
-// Minimal stdio LSP server for tests. It pushes one diagnostic on open and answers
-// definition and hover from fixed values.
-const send = (message) => {
-  const body = Buffer.from(JSON.stringify(message))
+// Minimal stdio LSP server for tests. By default it pushes one warning diagnostic on open and answers
+// navigation requests from fixed values. Feature flags let tests select pull diagnostics, errors, hangs,
+// and custom severities without another fixture.
+import fs from "node:fs"
+
+const args = process.argv.slice(2)
+const flag = (name) => args.includes(`--${name}`)
+const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
+const pullMode = flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
+const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
+const message = value("message") ?? "fake diagnostic"
+const hang = flag("hang")
+const errorMethod = value("error")
+const empty = flag("empty")
+const crashMarker = value("crash-marker")
+const docs = new Map()
+
+const send = (payload) => {
+  const body = Buffer.from(JSON.stringify(payload))
   process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`)
   process.stdout.write(body)
 }
@@ -14,50 +29,176 @@ process.stdin.on("data", (chunk) => {
     if (split === -1) return
     const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, split).toString())?.[1] ?? 0)
     if (buffer.length < split + 4 + length) return
-    const message = JSON.parse(buffer.subarray(split + 4, split + 4 + length).toString())
+    const payload = JSON.parse(buffer.subarray(split + 4, split + 4 + length).toString())
     buffer = buffer.subarray(split + 4 + length)
-    handle(message)
+    handle(payload)
   }
 })
 
+function diagnosticsFor(uri) {
+  if (empty) return []
+  if (hang) return []
+  return [
+    {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      severity,
+      message,
+    },
+  ]
+}
+
+function locationFor(uri) {
+  return [
+    {
+      uri,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    },
+  ]
+}
+
+function respond(id, result) {
+  if (id !== undefined) send({ jsonrpc: "2.0", id, result })
+}
+
+function error(id, method) {
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: `fake ${method} error` } })
+}
+
 function handle(message) {
-  if (message.method === "initialize") {
-    send({ jsonrpc: "2.0", id: message.id, result: { capabilities: { textDocumentSync: 1 } } })
+  if (message.id !== undefined && message.method === undefined) return
+  const method = message.method
+  const params = message.params ?? {}
+  if (method === "initialize") {
+    respond(message.id, {
+      capabilities: {
+        textDocumentSync: 1,
+        ...(pullMode === "static" ? { diagnosticProvider: {} } : {}),
+        definitionProvider: true,
+        referencesProvider: true,
+        hoverProvider: true,
+        documentSymbolProvider: true,
+        workspaceSymbolProvider: true,
+        implementationProvider: true,
+        callHierarchyProvider: true,
+      },
+    })
+    if (pullMode === "dynamic") {
+      send({
+        jsonrpc: "2.0",
+        id: "register-1",
+        method: "client/registerCapability",
+        params: {
+          registrations: [
+            {
+              id: "pull-1",
+              method: "textDocument/diagnostic",
+              registerOptions: { identifier: "fake", workspaceDiagnostics: false },
+            },
+          ],
+        },
+      })
+    }
     return
   }
-  if (message.method === "textDocument/didOpen") {
+  if (method === "initialized") return
+  if (method === "textDocument/didOpen") {
+    if (crashMarker) {
+      if (fs.existsSync(crashMarker)) {
+        // Continue normally on the replacement process.
+      } else {
+        fs.writeFileSync(crashMarker, "crashed")
+        process.exit(1)
+      }
+    }
+    docs.set(params.textDocument.uri, params.textDocument.text)
+    if (pullMode) return
+    if (hang) return
     send({
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
-      params: {
-        uri: message.params.textDocument.uri,
-        diagnostics: [
-          {
-            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-            severity: 2,
-            message: "fake diagnostic",
-          },
-        ],
-      },
+      params: { uri: params.textDocument.uri, diagnostics: diagnosticsFor(params.textDocument.uri) },
     })
     return
   }
-  if (message.method === "textDocument/definition") {
+  if (method === "textDocument/didChange") {
+    const uri = params.textDocument.uri
+    docs.set(uri, params.contentChanges?.at(-1)?.text ?? docs.get(uri))
+    if (pullMode) return
+    if (hang) return
     send({
       jsonrpc: "2.0",
-      id: message.id,
-      result: [
-        {
-          uri: message.params.textDocument.uri,
-          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-        },
-      ],
+      method: "textDocument/publishDiagnostics",
+      params: { uri, diagnostics: diagnosticsFor(uri) },
     })
     return
   }
-  if (message.method === "textDocument/hover") {
-    send({ jsonrpc: "2.0", id: message.id, result: { contents: "fake hover" } })
+  if (method === "textDocument/didClose") {
+    docs.delete(params.textDocument?.uri)
     return
   }
-  if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, result: null })
+  if (method === "textDocument/diagnostic") {
+    const uri = params.textDocument?.uri
+    if (hang) return
+    if (errorMethod === method) return error(message.id, method)
+    return respond(message.id, { kind: "full", items: diagnosticsFor(uri) })
+  }
+  if (errorMethod === method) return error(message.id, method)
+  if (method === "textDocument/definition") return respond(message.id, locationFor(params.textDocument.uri))
+  if (method === "textDocument/references") return respond(message.id, locationFor(params.textDocument.uri))
+  if (method === "textDocument/implementation") return respond(message.id, locationFor(params.textDocument.uri))
+  if (method === "textDocument/hover") return respond(message.id, { contents: "fake hover" })
+  if (method === "textDocument/documentSymbol") {
+    return respond(message.id, [
+      {
+        name: "fakeSymbol",
+        kind: 12,
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      },
+    ])
+  }
+  if (method === "workspace/symbol") {
+    return respond(message.id, [
+      {
+        name: `fakeWorkspaceSymbol:${params.query ?? ""}`,
+        kind: 12,
+        location: {
+          uri: `file:///workspace/${params.query ?? "symbol"}.fake`,
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        },
+      },
+    ])
+  }
+  if (method === "textDocument/prepareCallHierarchy") {
+    return respond(message.id, [
+      {
+        name: "fakeCall",
+        kind: 12,
+        uri: params.textDocument.uri,
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      },
+    ])
+  }
+  if (method === "callHierarchy/incomingCalls" || method === "callHierarchy/outgoingCalls") {
+    const item = params.item ?? {
+      name: "fakeCall",
+      kind: 12,
+      uri: "file:///workspace/fake.fake",
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    }
+    return respond(message.id, [
+      {
+        from: method === "callHierarchy/incomingCalls" ? item : item,
+        fromRanges: [{ start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }],
+      },
+    ])
+  }
+  if (method === "shutdown") return respond(message.id, null)
+  if (method === "exit") {
+    process.exit(0)
+    return
+  }
+  if (message.id !== undefined) respond(message.id, null)
 }

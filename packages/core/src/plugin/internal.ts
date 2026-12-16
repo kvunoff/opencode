@@ -24,6 +24,7 @@ import { ConfigFormatterPlugin } from "../config/plugin/formatter.js"
 import { ConfigIdentityPlugin } from "../config/plugin/identity.js"
 import { ConfigInstructionPlugin } from "../config/plugin/instruction.js"
 import { ConfigLspPlugin } from "../config/plugin/lsp.js"
+import { ConfigLspBuiltinsPlugin } from "../config/plugin/lsp-builtins.js"
 import { ConfigMcpPlugin } from "../config/plugin/mcp.js"
 import { ConfigObservers } from "../config/plugin/observers.js"
 import { ConfigProviderPlugin } from "../config/plugin/provider.js"
@@ -112,6 +113,7 @@ import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
 import { WebFetchTool } from "../tool/plugin/webfetch.js"
 import { WebSearchTool } from "../tool/plugin/websearch.js"
+import { LspTool } from "../tool/plugin/lsp.js"
 import { WellKnown } from "../wellknown.js"
 import { WriteTool } from "../tool/plugin/write.js"
 import { AgentPlugin } from "./agent.js"
@@ -224,6 +226,7 @@ export type Requirements = LayerNode.Output<typeof requirements>
 export type InternalPlugin = Plugin<Requirements | Scope.Scope>
 
 const pre = [
+  ConfigLspBuiltinsPlugin.Plugin,
   ToolInputRepairPlugin.Plugin,
   ConfigObservers.worktree,
   ConfigMcpPlugin.Plugin,
@@ -273,6 +276,7 @@ const pre = [
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,
+  LspTool.Plugin,
   WriteTool.Plugin,
   WarmingPlugin.Plugin,
 ] as const satisfies readonly InternalPlugin[]

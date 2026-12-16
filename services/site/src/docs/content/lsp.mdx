@@ -1,0 +1,141 @@
+---
+title: "LSP"
+description: "Enable built-in or custom language servers for diagnostics, hover, definitions, symbols, and call hierarchy."
+---
+
+OpenCode can run Language Server Protocol (LSP) servers and feed their diagnostics
+back to the model after edits. LSP is disabled by default; enable it in your
+configuration:
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "lsp": true,
+}
+```
+
+When enabled, OpenCode starts a server when a matching file is read or changed
+and includes error diagnostics in tool results after `write`, `edit`, and `patch`.
+The `read` tool warms up the matching server in the background.
+
+## Enable and configure
+
+Set `lsp` to `true` to enable every built-in server. An object also enables the
+built-ins and lets you override or add servers by name. `lsp: false` disables all
+servers, including servers added by plugins.
+
+```jsonc title="opencode.jsonc"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "lsp": {
+    "typescript": {
+      "disabled": true,
+    },
+    "my-lsp": {
+      "command": ["my-lsp", "--stdio"],
+      "extensions": [".my"],
+      "env": { "MY_LSP_MODE": "strict" },
+      "initialization": { "preferences": { "strict": true } },
+    },
+  },
+}
+```
+
+Each server entry has these fields:
+
+| Property         | Type                     | Required | Description                                                       |
+| ---------------- | ------------------------ | -------- | ----------------------------------------------------------------- |
+| `command`        | `string[]`               | Yes      | Executable followed by arguments.                                 |
+| `extensions`     | `string[]`               | Custom   | File extensions handled by the server, including the leading dot. |
+| `disabled`       | `boolean`                | No       | Set `true` to disable a built-in or inherited server.             |
+| `env`            | `Record<string, string>` | No       | Extra environment variables for the server process.               |
+| `initialization` | `Record<string, unknown>` | No      | Options sent as LSP `initializationOptions`.                      |
+
+Built-in server names may omit `extensions` because their bundled definitions
+supply them. Custom server names require `extensions`.
+
+## Built-ins
+
+OpenCode includes built-in definitions for popular languages:
+
+| Server                 | Extensions/requirements                                              |
+| ---------------------- | -------------------------------------------------------------------- |
+| `deno`                 | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` in Deno projects                |
+| `typescript`           | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`         |
+| `vue`                  | `.vue`                                                               |
+| `svelte`               | `.svelte`                                                            |
+| `astro`                | `.astro`                                                             |
+| `eslint`               | JavaScript/TypeScript/Vue projects with `eslint`                     |
+| `oxlint`               | JavaScript/TypeScript projects with `oxlint`                         |
+| `biome`                | JavaScript/TypeScript/JSON/CSS/HTML projects with Biome              |
+| `yaml-ls`              | `.yaml`, `.yml`                                                      |
+| `pyright`              | `.py`, `.pyi` (default Python server)                                |
+| `ty`                   | `.py`, `.pyi` with `OPENCODE_EXPERIMENTAL_LSP_TY=true`               |
+| `gopls`                | `.go`                                                                |
+| `ruby-lsp`             | `.rb`, `.rake`, `.gemspec`, `.ru`                                    |
+| `elixir-ls`            | `.ex`, `.exs`                                                        |
+| `zls`                  | `.zig`, `.zon`                                                       |
+| `csharp`, `razor`, `fsharp` | C#, Razor, F# projects with the .NET SDK                      |
+| `sourcekit-lsp`        | `.swift`, `.objc`, `.objcpp`                                         |
+| `rust`                 | `.rs`                                                                |
+| `clangd`               | `.c`, `.cpp`, `.h`, `.hpp` and other C/C++ extensions                |
+| `jdtls`                | `.java` with Java 21+                                                |
+| `kotlin-ls`            | `.kt`, `.kts`                                                        |
+| `lua-ls`               | `.lua`                                                               |
+| `php intelephense`     | `.php`                                                               |
+| `prisma`               | `.prisma`                                                            |
+| `dart`                 | `.dart`                                                              |
+| `ocaml-lsp`            | `.ml`, `.mli`                                                        |
+| `bash`                 | `.sh`, `.bash`, `.zsh`, `.ksh`                                       |
+| `terraform`            | `.tf`, `.tfvars`                                                     |
+| `texlab`               | `.tex`, `.bib`                                                       |
+| `dockerfile`           | `Dockerfile`, `.dockerfile`                                          |
+| `gleam`                | `.gleam`                                                             |
+| `clojure-lsp`          | `.clj`, `.cljs`, `.cljc`, `.edn`                                     |
+| `nixd`                 | `.nix`                                                               |
+| `tinymist`             | `.typ`, `.typc`                                                      |
+| `haskell-language-server` | `.hs`, `.lhs`                                                    |
+| `julials`              | `.jl`                                                                |
+
+Built-in servers start only when their executable and project requirements are
+present. Missing tools may be installed automatically when available; set
+`OPENCODE_DISABLE_LSP_DOWNLOAD=true` to disable downloads.
+
+## Diagnostics and the `lsp` tool
+
+After a file changes, OpenCode waits briefly for matching servers and appends
+error diagnostics to the tool result:
+
+```xml
+<diagnostics file="/project/src/app.ts">
+ERROR [12:5] Type 'string' is not assignable to type 'number'.
+</diagnostics>
+```
+
+Unavailable servers and timeouts never fail a file edit; they are treated as
+having no diagnostics for that mutation.
+
+The `lsp` tool supports these operations, with one-based line and character
+positions:
+
+- `goToDefinition`, `findReferences`, `goToImplementation`
+- `hover`
+- `documentSymbol`, `workspaceSymbol` (optional `query`)
+- `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`
+
+The tool uses the `lsp` permission action. To require approval before navigation:
+
+```jsonc
+{
+  "permissions": [
+    { "action": "lsp", "resource": "*", "effect": "ask" },
+  ],
+}
+```
+
+## Plugins
+
+Plugins can consume and configure the runtime through `ctx.lsp`, including
+`status`, `diagnostics`, `definition`, `references`, `hover`, `request`,
+`transform`, and `reload`. See the [plugin server API](/build/plugins/server)
+for the complete plugin contract.

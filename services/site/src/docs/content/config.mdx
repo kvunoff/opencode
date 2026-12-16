@@ -292,6 +292,19 @@ Format files after the `write`, `edit`, or `patch` tools change them. Set
 
 See the [formatters guide](/formatters) for built-ins and custom formatters.
 
+### LSP
+
+Enable language servers for diagnostics and code navigation. LSP is disabled
+by default.
+
+```jsonc
+{
+  "lsp": true,
+}
+```
+
+See the [LSP guide](/lsp) for built-in servers, custom server configuration, and the `lsp` tool.
+
 ### Media
 
 Control how oversized images loaded by the `read` tool are resized or rejected

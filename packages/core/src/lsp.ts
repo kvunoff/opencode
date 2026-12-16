@@ -2,29 +2,15 @@ export * as Lsp from "./lsp.js"
 
 import { Lsp as Schema } from "@opencode/schema/lsp"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { containsDirectory } from "@opencode/util/path"
 import { Cause, Context, Duration, Effect, Layer, Queue, Scope, Stream } from "effect"
 import { ChildProcess } from "effect/process"
 import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
 import { Client, type Session, type SpawnInput } from "./lsp/client.js"
+import { LANGUAGE_EXTENSIONS } from "./lsp/language.js"
+import { prepareOf, rootOf } from "./lsp/runtime-server.js"
 import { State } from "./state.js"
-
-const LANGUAGE_IDS: Record<string, string> = {
-  ".ts": "typescript",
-  ".mts": "typescript",
-  ".cts": "typescript",
-  ".tsx": "typescriptreact",
-  ".js": "javascript",
-  ".mjs": "javascript",
-  ".cjs": "javascript",
-  ".jsx": "javascriptreact",
-  ".py": "python",
-  ".pyi": "python",
-  ".rs": "rust",
-  ".go": "go",
-  ".php": "php",
-  ".phtml": "php",
-}
 
 type Data = {
   servers: Schema.Server[]
@@ -37,24 +23,59 @@ export type Editor = {
   remove: (name: string) => void
 }
 
+export interface DocumentSymbolInput {
+  readonly file: string
+}
+
+export interface WorkspaceSymbolInput {
+  readonly query: string
+  readonly file?: string
+}
+
 export interface Interface extends State.Transformable<Editor> {
+  /** Subscribe to client lifecycle changes for status consumers. */
+  readonly onChange: (listener: () => void) => Effect.Effect<() => void>
   readonly status: () => readonly Schema.Status[]
   readonly diagnostics: (input: Schema.DiagnosticsInput) => Effect.Effect<readonly Schema.Diagnostic[], Schema.Error>
   readonly definition: (input: Schema.PositionInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly references: (input: Schema.ReferencesInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly hover: (input: Schema.PositionInput) => Effect.Effect<Schema.Hover | null, Schema.Error>
   readonly request: (input: Schema.RequestInput) => Effect.Effect<unknown, Schema.Error>
+  /** Starts the matching servers and opens the document without waiting for diagnostics. */
+  readonly touch: (file: string) => Effect.Effect<void, Schema.Error>
+  readonly implementation: (input: Schema.PositionInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
+  readonly documentSymbol: (input: DocumentSymbolInput) => Effect.Effect<readonly unknown[], Schema.Error>
+  readonly workspaceSymbol: (input: WorkspaceSymbolInput) => Effect.Effect<readonly unknown[], Schema.Error>
+  readonly prepareCallHierarchy: (input: Schema.PositionInput) => Effect.Effect<readonly unknown[], Schema.Error>
+  readonly incomingCalls: (input: Schema.PositionInput) => Effect.Effect<readonly unknown[], Schema.Error>
+  readonly outgoingCalls: (input: Schema.PositionInput) => Effect.Effect<readonly unknown[], Schema.Error>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/LSP") {}
 
 function fail(cause: unknown, server?: string, file?: string) {
+  if (cause instanceof Schema.Error) return cause
   return new Schema.Error({
     message: cause instanceof Error ? cause.message : String(cause),
     ...(server ? { server } : {}),
     ...(file ? { file } : {}),
   })
 }
+
+type Target = {
+  readonly client: Client
+  readonly server: Schema.Server
+  readonly root: string
+  readonly file: string
+}
+
+type Match = {
+  readonly server: Schema.Server
+  readonly root: string
+  readonly file: string
+}
+
+const SYMBOL_KINDS = new Set([5, 6, 7, 11, 12, 13, 14, 22, 23])
 
 const layer = Layer.effect(
   Service,
@@ -64,10 +85,6 @@ const layer = Layer.effect(
     const scope = yield* Effect.scope
     const runPromise = Effect.runPromiseWith(yield* Effect.context())
     const paths = environment.path
-    const exists = (file: string) =>
-      Environment.exists(environment.files, file).pipe(
-        Effect.mapError((error) => fail(error, undefined, file)),
-      )
     const state = State.create<Data, Editor>({
       name: "lsp",
       initial: () => ({ servers: [] }),
@@ -86,6 +103,17 @@ const layer = Layer.effect(
     })
     const clients = new Map<string, { client: Client; server: Schema.Server }>()
     const retired = new Set<Client>()
+    const listeners = new Set<() => void>()
+    let lastServers = ""
+    const changed = () => {
+      for (const listener of listeners) {
+        try {
+          listener()
+        } catch {
+          // A status consumer must never break LSP lifecycle.
+        }
+      }
+    }
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const entry of clients.values()) entry.client.dispose()
@@ -97,12 +125,15 @@ const layer = Layer.effect(
 
     const reconcile = (servers: readonly Schema.Server[]) => {
       const current = new Map(servers.map((server) => [server.name, JSON.stringify(server)]))
+      let removed = false
       for (const [key, entry] of clients) {
         if (current.get(entry.server.name) === JSON.stringify(entry.server)) continue
         clients.delete(key)
         retired.add(entry.client)
         entry.client.retire()
+        removed = true
       }
+      if (removed) changed()
     }
 
     const readFile = (file: string) =>
@@ -154,35 +185,75 @@ const layer = Layer.effect(
         }).pipe(Scope.provide(scope)),
       )
 
-    const findRoot = (file: string, boundary: string, markers?: readonly string[]) =>
+    const exists = (file: string) =>
+      Environment.exists(environment.files, file).pipe(Effect.mapError((error) => fail(error, undefined, file)))
+
+    const findUp = (start: string, boundary: string, markers: readonly string[]) =>
       Effect.gen(function* () {
-        const directory = paths.dirname(file)
-        const relative = paths.relative(boundary, directory)
-        if (relative.startsWith("..") || paths.isAbsolute(relative)) return directory
-        if (!markers?.length) return boundary
-        let current = directory
+        let current = start
         while (true) {
           for (const marker of markers) {
             if (yield* exists(paths.join(current, marker))) return current
           }
-          if (current === boundary) return boundary
+          if (current === boundary) return undefined
           const parent = paths.dirname(current)
-          if (parent === current) return boundary
-          const up = paths.relative(boundary, parent)
-          if (up.startsWith("..") || paths.isAbsolute(up)) return boundary
+          if (parent === current) return undefined
+          if (!containsDirectory(boundary, parent)) return undefined
           current = parent
         }
       })
 
-    const target = (file: string) =>
+    const resolveRoot = (file: string, server: Schema.Server) =>
+      Effect.gen(function* () {
+        const boundary = location.project.directory
+        if (!containsDirectory(boundary, file)) return undefined
+        const directory = paths.dirname(file)
+        const custom = rootOf(server)
+        if (custom) {
+          const root = yield* custom({
+            file,
+            boundary,
+            directory,
+            path: paths,
+            exists: (path) => exists(path).pipe(Effect.catch(() => Effect.succeed(false))),
+          })
+          if (root) return root
+        }
+        if (server.excludeMarkers?.length) {
+          const excluded = yield* findUp(directory, boundary, server.excludeMarkers)
+          if (excluded) return undefined
+        }
+        if (!server.markers?.length) return server.strict ? undefined : boundary
+        const matched = yield* findUp(directory, boundary, server.markers)
+        if (matched) return matched
+        return server.strict ? undefined : boundary
+      })
+
+    const matches = (server: Schema.Server, file: string) => {
+      const extension = paths.extname(file).toLowerCase()
+      const extensions = server.extensions
+      if (!extensions || extensions.length === 0) return true
+      if (extensions.some((item) => item.toLowerCase() === extension)) return true
+      return Object.keys(server.languageIds ?? {}).some((item) => item.toLowerCase() === extension)
+    }
+
+    const resolve = (file: string, options?: { readonly text?: string }) =>
       Effect.gen(function* () {
         const resolved = paths.resolve(location.directory, file)
-        if (!(yield* exists(resolved))) {
-          return yield* Effect.fail(new Schema.Error({ message: `File not found: ${file}`, file: resolved }))
+        if (options?.text === undefined) {
+          if (!(yield* exists(resolved))) {
+            return yield* Effect.fail(new Schema.Error({ message: `File not found: ${file}`, file: resolved }))
+          }
         }
-        const extension = paths.extname(resolved).toLowerCase()
-        const server = state.get().servers.find((item) => (item.extensions ?? []).includes(extension))
-        if (!server) {
+        const boundary = location.project.directory
+        if (!containsDirectory(boundary, resolved)) {
+          return yield* Effect.fail(
+            new Schema.Error({ message: `File is outside the workspace: ${file}`, file: resolved }),
+          )
+        }
+        const found = state.get().servers.filter((server) => matches(server, resolved))
+        if (found.length === 0) {
+          const extension = paths.extname(resolved).toLowerCase()
           return yield* Effect.fail(
             new Schema.Error({
               message: `No language server handles ${extension || file}. Add one to lsp in the config or from a plugin.`,
@@ -190,98 +261,271 @@ const layer = Layer.effect(
             }),
           )
         }
-        const root = yield* findRoot(resolved, location.project.directory, server.markers)
-        const key = `${server.name}\0${root}\0${JSON.stringify(server)}`
+        const matchesList: Match[] = []
+        for (const server of found) {
+          const root = yield* resolveRoot(resolved, server)
+          if (!root) continue
+          matchesList.push({ server, root, file: resolved })
+        }
+        if (matchesList.length === 0) {
+          return yield* Effect.fail(
+            new Schema.Error({
+              message: `No language server handles ${file}. Add one to lsp in the config or from a plugin.`,
+              file: resolved,
+            }),
+          )
+        }
+        return matchesList
+      })
+
+    const clientFor = (target: Match) =>
+      Effect.gen(function* () {
+        const key = `${target.server.name}\0${target.root}\0${JSON.stringify(target.server)}`
         const existing = clients.get(key)
-        if (existing?.client.usable) return { ...existing, file: resolved, root }
+        if (existing?.client.usable) {
+          return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
+        }
         if (existing) {
           clients.delete(key)
           existing.client.dispose()
         }
+        const prepare = prepareOf(target.server)
+        let command = target.server.command
+        let env = target.server.env
+        let initialization = target.server.initialization
+        if (prepare) {
+          const prepared = yield* prepare(target.root).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          if (!prepared) return undefined
+          command = prepared.command
+          env = { ...target.server.env, ...prepared.env }
+          initialization = { ...target.server.initialization, ...prepared.initialization }
+        }
+        if (command.length === 0) return undefined
         const client = new Client({
-          command: server.command,
-          root,
-          env: server.env,
-          initialization: server.initialization,
-          refresh: server.refresh,
+          command,
+          root: target.root,
+          env,
+          initialization,
+          refresh: target.server.refresh,
+          timeoutMs: target.server.timeoutMs,
           path: paths,
           language: (input) => {
             const ext = paths.extname(input).toLowerCase()
-            return server.languageIds?.[ext] ?? LANGUAGE_IDS[ext] ?? (ext.slice(1) || "plaintext")
+            return target.server.languageIds?.[ext] ?? LANGUAGE_EXTENSIONS[ext] ?? (ext.slice(1) || "plaintext")
           },
           readFile,
           spawn,
         })
-        const entry = { client, server }
-        clients.set(key, entry)
-        return { ...entry, file: resolved, root }
+        clients.set(key, { client, server: target.server })
+        return { ok: true as const, target: { client, server: target.server, root: target.root, file: target.file } }
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.succeed({ ok: false as const, error: fail(error, target.server.name, target.file) }),
+        ),
+      )
+
+    const targets = (file: string, options?: { readonly text?: string }) =>
+      Effect.gen(function* () {
+        const list = yield* resolve(file, options)
+        const built = yield* Effect.forEach(list, clientFor)
+        const ready: Target[] = []
+        let failure: Schema.Error | undefined
+        for (const entry of built) {
+          if (entry === undefined) continue
+          if (entry.ok) ready.push(entry.target)
+          else failure = failure ?? entry.error
+        }
+        if (ready.length === 0) {
+          return yield* Effect.fail(
+            failure ??
+              new Schema.Error({
+                message: `No language server is available for ${file}`,
+                file,
+              }),
+          )
+        }
+        return ready
       })
 
-    const run = <A>(input: string, operation: (client: Client, file: string) => Promise<A>) =>
+    const attempt = <A>(target: Target, operation: (client: Client) => Promise<A>) =>
+      Effect.tryPromise({
+        try: () => operation(target.client),
+        catch: (cause) => fail(cause, target.server.name, target.file),
+      })
+
+    const runAll = <A>(
+      list: readonly Target[],
+      operation: (client: Client, target: Target) => Promise<A>,
+    ) =>
       Effect.gen(function* () {
-        const found = yield* target(input)
-        const value = yield* Effect.tryPromise({
-          try: () => operation(found.client, found.file),
-          catch: (cause) => fail(cause, found.server.name, found.file),
-        })
-        return value
+        const results = yield* Effect.forEach(
+          list,
+          (target) =>
+            attempt(target, (client) => operation(client, target)).pipe(
+              Effect.map((value) => ({ ok: true as const, value })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+            ),
+          { concurrency: "unbounded" },
+        )
+        const successes = results.flatMap((result) => (result.ok ? [result.value] : []))
+        const failures = results.flatMap((result) => (result.ok ? [] : [result.error]))
+        return { successes, failures }
       })
 
     const diagnostics = Effect.fn("LSP.diagnostics")(function* (input: Schema.DiagnosticsInput) {
-      const result = yield* run(input.file, (client, file) => client.check(file, input.timeoutMs))
-      return result as readonly Schema.Diagnostic[]
+      const list = yield* targets(input.file, { text: input.text })
+      const results = yield* runAll(list, (client) => client.check(input.file, { text: input.text, timeoutMs: input.timeoutMs }))
+      if (results.successes.length === 0) {
+        const failure = results.failures[0]
+        return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+      }
+      const items = results.successes.flat()
+      const seen = new Set<string>()
+      return items.filter((item) => {
+        const key = JSON.stringify(item)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      }) as readonly Schema.Diagnostic[]
     })
 
-    const locate = Effect.fnUntraced(function* (input: Schema.PositionInput) {
-      const found = yield* target(input.file)
-      const params = yield* Effect.tryPromise({
-        try: () => found.client.position(found.file, input.line, input.character),
-        catch: (cause) => fail(cause, found.server.name, found.file),
-      })
-      return { found, params }
-    })
-
-    const at = (input: Schema.PositionInput, method: string, params: (value: unknown) => unknown, timeoutMs?: number) =>
+    const reference = (input: Schema.PositionInput, method: string, makeParams: (position: unknown) => unknown) =>
       Effect.gen(function* () {
-        const located = yield* locate(input)
-        return yield* Effect.tryPromise({
-          try: () => located.found.client.request(method, params(located.params), timeoutMs),
-          catch: (cause) => fail(cause, located.found.server.name, located.found.file),
+        const list = yield* targets(input.file)
+        const results = yield* runAll(list, async (client, target) => {
+          const position = await client.position(target.file, input.line, input.character)
+          return client.request(method, makeParams(position))
         })
+        if (results.successes.length === 0) {
+          const failure = results.failures[0]
+          return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+        }
+        return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
       })
+
+    const touch = Effect.fn("LSP.touch")(function* (file: string) {
+      const list = yield* targets(file)
+      const results = yield* runAll(list, (client, target) => client.sync(target.file))
+      if (results.successes.length === 0 && results.failures.length > 0) {
+        return yield* Effect.fail(results.failures[0]!)
+      }
+    })
 
     const definition = Effect.fn("LSP.definition")(function* (input: Schema.PositionInput) {
-      const result = yield* at(input, "textDocument/definition", (value) => value)
-      return (Array.isArray(result) ? result : result ? [result] : []) as readonly Schema.Location[]
+      return (yield* reference(input, "textDocument/definition", (value) => value)) as readonly Schema.Location[]
     })
 
     const references = Effect.fn("LSP.references")(function* (input: Schema.ReferencesInput) {
-      const result = yield* at(input, "textDocument/references", (value) => ({
+      return (yield* reference(input, "textDocument/references", (value) => ({
         ...(value as Record<string, unknown>),
         context: { includeDeclaration: input.includeDeclaration ?? true },
-      }))
-      return (Array.isArray(result) ? result : result ? [result] : []) as readonly Schema.Location[]
+      }))) as readonly Schema.Location[]
+    })
+
+    const implementation = Effect.fn("LSP.implementation")(function* (input: Schema.PositionInput) {
+      return (yield* reference(input, "textDocument/implementation", (value) => value)) as readonly Schema.Location[]
     })
 
     const hover = Effect.fn("LSP.hover")(function* (input: Schema.PositionInput) {
-      const result = yield* at(input, "textDocument/hover", (value) => value)
-      return (result ?? null) as Schema.Hover | null
+      const list = yield* targets(input.file)
+      const results = yield* runAll(list, async (client, target) => {
+        const position = await client.position(target.file, input.line, input.character)
+        return client.request("textDocument/hover", position)
+      })
+      if (results.successes.length === 0) {
+        const failure = results.failures[0]
+        return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+      }
+      return (results.successes.find((value) => value !== null && value !== undefined) ?? null) as Schema.Hover | null
     })
 
     const request = Effect.fn("LSP.request")(function* (input: Schema.RequestInput) {
+      const list = yield* targets(input.file)
+      const target = list[0]!
       if (input.line !== undefined && input.character !== undefined) {
-        return yield* at(
-          { file: input.file, line: input.line, character: input.character },
-          input.method,
-          (value) => input.params ?? value,
-          input.timeoutMs,
-        )
+        const located = yield* attempt(target, (client) => client.position(target.file, input.line!, input.character!))
+        const params = input.params ?? located
+        const result = yield* attempt(target, (client) => client.request(input.method, params, input.timeoutMs))
+        return result
       }
-      const found = yield* target(input.file)
-      return yield* Effect.tryPromise({
-        try: () => found.client.request(input.method, input.params, input.timeoutMs),
-        catch: (cause) => fail(cause, found.server.name, found.file),
+      yield* attempt(target, (client) => client.sync(target.file))
+      const result = yield* attempt(target, (client) =>
+        client.request(input.method, input.params ?? null, input.timeoutMs),
+      )
+      return result
+    })
+
+    const documentSymbol = Effect.fn("LSP.documentSymbol")(function* (input: DocumentSymbolInput) {
+      const list = yield* targets(input.file)
+      const results = yield* runAll(list, async (client, target) => {
+        await client.sync(target.file)
+        return client.request("textDocument/documentSymbol", { textDocument: { uri: client.documentUri(target.file) } })
       })
+      if (results.successes.length === 0) {
+        const failure = results.failures[0]
+        return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+      }
+      return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
+    })
+
+    const workspaceSymbol = Effect.fn("LSP.workspaceSymbol")(function* (input: WorkspaceSymbolInput) {
+      const list = input.file
+        ? yield* targets(input.file)
+        : [...clients.values()].map((entry) => ({
+            client: entry.client,
+            server: entry.server,
+            root: entry.client.root,
+            file: paths.join(location.directory, "workspace-symbol"),
+          }))
+      if (list.length === 0) {
+        return yield* Effect.fail(new Schema.Error({ message: "No language server available" }))
+      }
+      const results = yield* runAll(list, (client) => client.request("workspace/symbol", { query: input.query }))
+      if (results.successes.length === 0) {
+        const failure = results.failures[0]
+        return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+      }
+      return results.successes.flatMap((value) => {
+        if (!Array.isArray(value)) return []
+        return value
+          .filter((item) => {
+            if (!item || typeof item !== "object") return false
+            const kind = (item as Record<string, unknown>).kind
+            return typeof kind === "number" && SYMBOL_KINDS.has(kind)
+          })
+          .slice(0, 10)
+      })
+    })
+
+    const callHierarchy = (
+      input: Schema.PositionInput,
+      operation: "prepare" | "incoming" | "outgoing",
+    ) =>
+      Effect.gen(function* () {
+        const list = yield* targets(input.file)
+        const results = yield* runAll(list, async (client, target) => {
+          const position = await client.position(target.file, input.line, input.character)
+          const items = await client.request("textDocument/prepareCallHierarchy", position)
+          if (operation === "prepare") return items
+          if (!Array.isArray(items) || items.length === 0) return []
+          const method = operation === "incoming" ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls"
+          return client.request(method, { item: items[0] })
+        })
+        if (results.successes.length === 0) {
+          const failure = results.failures[0]
+          return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
+        }
+        return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
+      })
+
+    const prepareCallHierarchy = Effect.fn("LSP.prepareCallHierarchy")(function* (input: Schema.PositionInput) {
+      return yield* callHierarchy(input, "prepare")
+    })
+    const incomingCalls = Effect.fn("LSP.incomingCalls")(function* (input: Schema.PositionInput) {
+      return yield* callHierarchy(input, "incoming")
+    })
+    const outgoingCalls = Effect.fn("LSP.outgoingCalls")(function* (input: Schema.PositionInput) {
+      return yield* callHierarchy(input, "outgoing")
     })
 
     const status = () => {
@@ -299,15 +543,37 @@ const layer = Layer.effect(
         state.transform((editor) => {
           callback(editor)
           reconcile(editor.list())
+          const next = editor
+            .list()
+            .map((server) => `${server.name}\0${JSON.stringify(server)}`)
+            .join("\n")
+          if (next !== lastServers) {
+            lastServers = next
+            changed()
+          }
         }),
       reload: () =>
         Effect.tap(state.reload(), () => Effect.sync(() => reconcile(state.get().servers))),
+      onChange: (listener) =>
+        Effect.sync(() => {
+          listeners.add(listener)
+          return () => {
+            listeners.delete(listener)
+          }
+        }),
       status,
       diagnostics,
       definition,
       references,
       hover,
       request,
+      touch,
+      implementation,
+      documentSymbol,
+      workspaceSymbol,
+      prepareCallHierarchy,
+      incomingCalls,
+      outgoingCalls,
     })
   }),
 )
