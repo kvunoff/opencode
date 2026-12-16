@@ -2,6 +2,8 @@
 // navigation requests from fixed values. Feature flags let tests select pull diagnostics, errors, hangs,
 // and custom severities without another fixture.
 import fs from "node:fs"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 const args = process.argv.slice(2)
 const flag = (name) => args.includes(`--${name}`)
@@ -230,7 +232,7 @@ function handle(message) {
         name: `fakeWorkspaceSymbol:${params.query ?? ""}`,
         kind: 12,
         location: {
-          uri: `file:///workspace/${params.query ?? "symbol"}.fake`,
+          uri: pathToFileURL(path.join(process.cwd(), `${params.query || "symbol"}.fake`)).href,
           range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
         },
       },

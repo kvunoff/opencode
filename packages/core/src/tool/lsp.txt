@@ -21,6 +21,6 @@ Position operations (all except documentSymbol and workspaceSymbol) also require
 workspaceSymbol also accepts:
 - query: A query string to filter symbols by. Empty string requests all symbols.
 
-For workspaceSymbol, filePath is not sent in the LSP workspace/symbol request. It is used by opencode to start the matching language server; results are gathered from all active language servers.
+For workspaceSymbol, filePath is not sent in the LSP workspace/symbol request. It is used by opencode to start the matching language server; results are gathered from all active language servers, restricted to files inside the workspace, and capped at 100 symbols.
 
 Note: LSP servers must be configured for the file type. If no server is available, an error will be returned.

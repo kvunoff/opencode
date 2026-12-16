@@ -580,6 +580,19 @@ const layer = Layer.effect(
       return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
     })
 
+    const workspaceFile = (uri: string) => {
+      if (!uri.startsWith("file://")) return undefined
+      let file: string
+      try {
+        file = decodeURIComponent(uri.slice("file://".length))
+      } catch {
+        return undefined
+      }
+      if (paths.sep === "\\" && /^\/[A-Za-z]:\//.test(file)) file = paths.normalize(file.slice(1))
+      const resolved = paths.resolve(location.directory, file)
+      return containsDirectory(location.project.directory, resolved) ? resolved : undefined
+    }
+
     const workspaceSymbol = Effect.fn("LSP.workspaceSymbol")(function* (input: WorkspaceSymbolInput) {
       const list = input.file
         ? yield* targets(input.file)
@@ -603,6 +616,8 @@ const layer = Layer.effect(
       const symbols: { readonly item: Record<string, unknown>; readonly order: number; readonly rank: number }[] = []
       for (const value of results.successes) {
         for (const { item, name } of workspaceSymbols(value)) {
+          const uri = (item.location as Record<string, unknown>).uri as string
+          if (!workspaceFile(uri)) continue
           const key = workspaceSymbolKey(item)
           if (seen.has(key)) continue
           seen.add(key)

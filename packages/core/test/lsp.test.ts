@@ -1,5 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { expect } from "bun:test"
 import { Effect, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -172,12 +173,14 @@ it.live("keeps every workspace symbol kind and deduplicates locations", () =>
     const file = path.join(location.directory, "symbols.fake")
     yield* Effect.promise(() => fs.writeFile(file, "x"))
     const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const fileUri = (name: string) => pathToFileURL(path.join(location.directory, name)).href
     const symbols = [
-      { name: "Endpoint", kind: 10, location: { uri: "file:///workspace/a.fake", range } },
-      { name: "logfmt", kind: 2, location: { uri: "file:///workspace/b.fake", range } },
-      { name: "field", kind: 8, location: { uri: "file:///workspace/c.fake", range } },
-      { name: "ChartPoints", kind: 26, location: { uri: "file:///workspace/d.fake", range } },
-      { name: "Endpoint", kind: 10, location: { uri: "file:///workspace/a.fake", range } },
+      { name: "Endpoint", kind: 10, location: { uri: fileUri("a.fake"), range } },
+      { name: "logfmt", kind: 2, location: { uri: fileUri("b.fake"), range } },
+      { name: "field", kind: 8, location: { uri: fileUri("c.fake"), range } },
+      { name: "ChartPoints", kind: 26, location: { uri: fileUri("d.fake"), range } },
+      { name: "Dependency", kind: 12, location: { uri: "file:///elsewhere/dep.fake", range } },
+      { name: "Endpoint", kind: 10, location: { uri: fileUri("a.fake"), range } },
     ]
     yield* service.transform((editor) =>
       editor.set({
@@ -203,15 +206,16 @@ it.live("ranks exact and prefix workspace symbols before fuzzy matches and caps 
     const file = path.join(location.directory, "symbols.fake")
     yield* Effect.promise(() => fs.writeFile(file, "x"))
     const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const fileUri = (name: string) => pathToFileURL(path.join(location.directory, name)).href
     const symbols = [
       ...Array.from({ length: 99 }, (_, index) => ({
         name: `fuzzy_${index}`,
         kind: 12,
-        location: { uri: `file:///workspace/fuzzy_${index}.fake`, range },
+        location: { uri: fileUri(`fuzzy_${index}.fake`), range },
       })),
-      { name: "needle_prefix", kind: 12, location: { uri: "file:///workspace/prefix.fake", range } },
-      { name: "needle", kind: 10, location: { uri: "file:///workspace/needle.fake", range } },
-      { name: "needle", kind: 10, location: { uri: "file:///workspace/needle.fake", range } },
+      { name: "needle_prefix", kind: 12, location: { uri: fileUri("prefix.fake"), range } },
+      { name: "needle", kind: 10, location: { uri: fileUri("needle.fake"), range } },
+      { name: "needle", kind: 10, location: { uri: fileUri("needle.fake"), range } },
     ]
     yield* service.transform((editor) =>
       editor.set({

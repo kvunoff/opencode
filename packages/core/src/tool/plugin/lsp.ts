@@ -17,7 +17,12 @@ const failureMessage = (error: unknown) =>
       : String(error)
 
 const toolFailure = (error: unknown) =>
-  error instanceof ToolFailure ? error : new ToolFailure({ message: failureMessage(error), error })
+  error instanceof ToolFailure
+    ? error
+    : new ToolFailure({
+        message: failureMessage(error),
+        ...(error instanceof Permission.BlockedError || error instanceof Permission.CorrectedError ? { error } : {}),
+      })
 
 export const name = "lsp"
 

@@ -124,7 +124,8 @@ The `lsp` tool supports these operations:
 
 Position operations require one-based `line` and `character`; `documentSymbol` and
 `workspaceSymbol` need only `filePath`. `workspaceSymbol` starts the matching
-language server for `filePath` and searches all active language servers. The tool
+language server for `filePath` and searches all active language servers, keeping
+workspace files and capping results at 100 symbols. The tool
 works with files inside the workspace. The tool uses the `lsp` permission action.
 To require approval before navigation:
 

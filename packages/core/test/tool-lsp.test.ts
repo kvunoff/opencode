@@ -1,5 +1,6 @@
 import fs from "fs/promises"
 import path from "path"
+import { pathToFileURL } from "node:url"
 import { describe, expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -260,6 +261,12 @@ describe("LspTool", () => {
                 ),
               ).toContain("File not found:")
               expect(
+                yield* executeTool(
+                  registry,
+                  call("lsp", { operation: "hover", filePath: "missing.fake", line: 1, character: 1 }, "call-missing-type"),
+                ),
+              ).toMatchObject({ status: "error", error: { type: "tool.execution" } })
+              expect(
                 yield* rawToolFailure(
                   registry,
                   call("lsp", { operation: "hover", filePath: "sample.md", line: 1, character: 1 }, "call-extension"),
@@ -337,7 +344,7 @@ describe("LspTool", () => {
                         name: "secondWorkspaceSymbol",
                         kind: 10,
                         location: {
-                          uri: "file:///workspace/second.fake",
+                          uri: pathToFileURL(path.join(tmp.path, "second.fake")).href,
                           range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
                         },
                       },
