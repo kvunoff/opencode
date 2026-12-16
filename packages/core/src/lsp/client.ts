@@ -28,11 +28,13 @@ export interface Options {
   readonly readFile: (file: string) => Promise<string>
   readonly spawn: (input: SpawnInput) => Promise<Session>
   readonly onStateChange?: () => void
+  readonly onInitializeError?: () => void
 }
 
 export interface CheckOptions {
   readonly text?: string
   readonly timeoutMs?: number
+  readonly mode?: "document" | "full"
 }
 
 export interface SyncResult {
@@ -52,6 +54,7 @@ type Waiter = {
   readonly reject: (error: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
   readonly expectedVersion?: number
+  debounceTimer?: ReturnType<typeof setTimeout>
 }
 
 type Message = Record<string, unknown>
@@ -68,6 +71,7 @@ type Registration = {
   readonly registerOptions?: { readonly identifier?: string; readonly workspaceDiagnostics?: boolean }
 }
 
+const DIAGNOSTICS_DEBOUNCE_MS = 150
 const DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS = 5_000
 const DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS = 10_000
 const DIAGNOSTICS_REQUEST_TIMEOUT_MS = 3_000
@@ -206,6 +210,7 @@ export class Client {
   private readonly readFile: (file: string) => Promise<string>
   private readonly spawn: (input: SpawnInput) => Promise<Session>
   private readonly onStateChange?: () => void
+  private readonly onInitializeError?: () => void
   private session: Session | null = null
   private readonly state = { buffer: Buffer.alloc(0) }
   private nextId = 1
@@ -221,7 +226,8 @@ export class Client {
   private stderr = ""
   private initializing: Promise<void> | undefined
   private initialized = false
-  private pull = false
+  private staticPull = false
+  private workspacePull = false
   private syncKind: number | undefined
   private dead = false
   private disposed = false
@@ -241,6 +247,7 @@ export class Client {
     this.readFile = options.readFile
     this.spawn = options.spawn
     this.onStateChange = options.onStateChange
+    this.onInitializeError = options.onInitializeError
   }
 
   private notifyState() {
@@ -381,7 +388,8 @@ export class Client {
           this.initializationTimeoutMs,
         )
         const capabilities = record(record(result)?.capabilities) as ServerCapabilities | undefined
-        this.pull = Boolean(capabilities?.diagnosticProvider)
+        this.staticPull = Boolean(capabilities?.diagnosticProvider)
+        this.workspacePull = record(capabilities?.diagnosticProvider)?.workspaceDiagnostics === true
         this.syncKind = getSyncKind(capabilities)
         this.initialized = true
         this.notify({ jsonrpc: "2.0", method: "initialized", params: {} })
@@ -393,6 +401,11 @@ export class Client {
           })
         }
       } catch (error) {
+        try {
+          this.onInitializeError?.()
+        } catch {
+          // Failure observers must not replace the initialization error.
+        }
         this.dispose()
         throw error
       }
@@ -407,38 +420,55 @@ export class Client {
   private async checkFile(file: string, options?: CheckOptions) {
     await this.initializeSession()
     const uri = this.uri(file)
+    const mode = options?.mode ?? "document"
     const timeoutMs =
       options?.timeoutMs ??
-      (this.pull ? DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS : DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS)
+      (this.staticPull || mode === "full"
+        ? DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS
+        : DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS)
     const text = options?.text ?? (await this.readFile(file))
     const open = this.opened.get(uri)
     const changed = !open || open.text !== text
 
-    if (this.pull || this.documentPullSupported()) {
+    if (this.pullAvailable(mode)) {
       await this.syncDocument(file, text)
-      const pull = await this.pullDocumentDiagnostics(uri, timeoutMs)
-      this.pullDiagnostics.set(uri, pull)
-      return dedupeDiagnostics(pull)
+      return this.pull(uri, timeoutMs, mode)
     }
 
     if (!changed && this.pushDiagnostics.has(uri)) {
       return dedupeDiagnostics(this.pushDiagnostics.get(uri) ?? [])
     }
 
+    const startedAt = Date.now()
     const expectedVersion = this.expectedVersion(uri, changed)
     const wait = this.waitForDiagnostics(uri, timeoutMs, expectedVersion)
+    const registration = this.waitForRegistration(timeoutMs, () => this.pullAvailable(mode))
     try {
       const synced = await this.syncDocument(file, text)
       if (!synced.changed && this.pushDiagnostics.has(uri)) {
-        this.removeWatcher(uri, wait.waiter)
-        wait.waiter.timer && clearTimeout(wait.waiter.timer)
+        registration.cancel()
+        this.cancelWaiter(uri, wait.waiter)
         return dedupeDiagnostics(this.pushDiagnostics.get(uri) ?? [])
       }
-      const diagnostics = await wait.promise
-      return dedupeDiagnostics(diagnostics)
+      const winner = await Promise.race([
+        wait.promise.then((diagnostics) => ({ type: "push" as const, diagnostics })),
+        registration.promise.then((changed) => ({ type: "registration" as const, changed })),
+      ])
+      if (winner.type === "push") {
+        registration.cancel()
+        return dedupeDiagnostics(winner.diagnostics)
+      }
+      if (!winner.changed) {
+        const diagnostics = await wait.promise
+        return dedupeDiagnostics(diagnostics)
+      }
+      // The server registered diagnostics after the first check began; query pull now.
+      this.cancelWaiter(uri, wait.waiter)
+      const remaining = Math.max(1, timeoutMs - Math.max(0, Date.now() - startedAt))
+      return this.pull(uri, remaining, mode)
     } catch (error) {
-      clearTimeout(wait.waiter.timer)
-      this.removeWaiter(uri, wait.waiter)
+      registration.cancel()
+      this.cancelWaiter(uri, wait.waiter)
       throw error
     }
   }
@@ -460,6 +490,22 @@ export class Client {
         return true
     }
     return false
+  }
+
+  private workspacePullSupported() {
+    if (this.workspacePull) return true
+    for (const registration of this.registrations.values()) {
+      if (
+        registration.method === "textDocument/diagnostic" &&
+        registration.registerOptions?.workspaceDiagnostics === true
+      )
+        return true
+    }
+    return false
+  }
+
+  private pullAvailable(mode: "document" | "full") {
+    return this.staticPull || this.documentPullSupported() || (mode === "full" && this.workspacePullSupported())
   }
 
   position(file: string, line: number, character: number, text?: string) {
@@ -533,6 +579,7 @@ export class Client {
     for (const [uri, set] of this.waiters) {
       for (const waiter of set) {
         clearTimeout(waiter.timer)
+        if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
         waiter.reject(error)
       }
       this.waiters.delete(uri)
@@ -564,7 +611,9 @@ export class Client {
     if (set.size === 0) this.waiters.delete(uri)
   }
 
-  private removeWatcher(uri: string, waiter: Waiter) {
+  private cancelWaiter(uri: string, waiter: Waiter) {
+    clearTimeout(waiter.timer)
+    if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
     this.removeWaiter(uri, waiter)
   }
 
@@ -608,21 +657,19 @@ export class Client {
     const waiters = this.waiters.get(uri)
     if (waiters) {
       for (const waiter of [...waiters]) {
-        if (
-          version !== undefined &&
-          waiter.expectedVersion !== undefined &&
-          version === waiter.expectedVersion
-        ) {
+        const matchesVersion =
+          version === undefined || waiter.expectedVersion === undefined || version === waiter.expectedVersion
+        if (!matchesVersion) continue
+        // Wait for a short quiet period so rapid follow-up pushes (for example TypeScript's first open)
+        // settle on the newest diagnostics instead of resolving with the first partial list.
+        if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
+        const settle = setTimeout(() => {
           this.removeWaiter(uri, waiter)
           clearTimeout(waiter.timer)
-          waiter.resolve(diagnostics)
-          continue
-        }
-        if (version === undefined || waiter.expectedVersion === undefined) {
-          this.removeWaiter(uri, waiter)
-          clearTimeout(waiter.timer)
-          waiter.resolve(diagnostics)
-        }
+          waiter.resolve(this.pushDiagnostics.get(uri) ?? diagnostics)
+        }, DIAGNOSTICS_DEBOUNCE_MS)
+        ;(settle as { unref?: () => void }).unref?.()
+        waiter.debounceTimer = settle
       }
     }
     for (const listener of this.diagnosticListeners) listener({ path: uri })
@@ -758,7 +805,7 @@ export class Client {
     }
     const promise = new Promise<unknown[]>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.removeWaiter(uri, waiter)
+        this.cancelWaiter(uri, waiter)
         reject(new Error(`No diagnostics from language server within ${timeoutMs}ms`))
       }, timeoutMs)
       ;(timer as { unref?: () => void }).unref?.()
@@ -766,6 +813,68 @@ export class Client {
       this.addWaiter(uri, waiter)
     })
     return { promise, waiter, timer: waiter.timer }
+  }
+
+  private waitForRegistration(timeoutMs: number, ready: () => boolean) {
+    let finished = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let finish: (value: boolean) => void = () => {}
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      this.registrationListeners.delete(listener)
+    }
+    const listener = () => {
+      if (ready()) finish(true)
+    }
+    const promise = new Promise<boolean>((resolve) => {
+      const finishValue = (value: boolean) => {
+        if (finished) return
+        finished = true
+        cleanup()
+        resolve(value)
+      }
+      finish = finishValue
+      this.registrationListeners.add(listener)
+      timer = setTimeout(() => finishValue(false), timeoutMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    const cancel = () => {
+      if (finished) return
+      finished = true
+      cleanup()
+    }
+    return { promise, cancel }
+  }
+
+  private async pull(uri: string, timeoutMs: number, mode: "document" | "full") {
+    const deadline = Date.now() + timeoutMs
+    let handled = false
+    let failure: unknown
+    const results: unknown[] = []
+    const documentSupported = this.staticPull || this.documentPullSupported()
+    const workspaceSupported = mode === "full" && this.workspacePullSupported()
+    if (workspaceSupported) {
+      try {
+        const workspace = await this.pullWorkspaceDiagnostics(deadline)
+        handled = true
+        for (const [target, diagnostics] of workspace) this.pullDiagnostics.set(target, diagnostics)
+        results.push(...(workspace.get(uri) ?? []))
+      } catch (error) {
+        failure = failure ?? error
+      }
+    }
+    if (documentSupported) {
+      try {
+        const diagnostics = await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
+        this.pullDiagnostics.set(uri, diagnostics)
+        results.push(...diagnostics)
+        handled = true
+      } catch (error) {
+        failure = failure ?? error
+      }
+    }
+    if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
+    return dedupeDiagnostics(results)
   }
 
   private async pullDocumentDiagnostics(uri: string, timeoutMs: number) {
@@ -778,7 +887,9 @@ export class Client {
               registration.method === "textDocument/diagnostic" &&
               registration.registerOptions?.workspaceDiagnostics !== true,
           )
-          .flatMap((registration) => (registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [])),
+          .flatMap((registration) =>
+            registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [],
+          ),
       ),
     ]
     const requests: Promise<unknown>[] = [this.requestPullDocument(uri, deadline)]
@@ -792,20 +903,73 @@ export class Client {
     throw failure?.reason ?? new Error("Language server did not return diagnostics")
   }
 
+  private async pullWorkspaceDiagnostics(deadline: number) {
+    const identifiers = [
+      ...new Set(
+        [...this.registrations.values()]
+          .filter(
+            (registration) =>
+              registration.method === "textDocument/diagnostic" &&
+              registration.registerOptions?.workspaceDiagnostics === true,
+          )
+          .flatMap((registration) =>
+            registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [],
+          ),
+      ),
+    ]
+    const requests: Promise<unknown>[] = [this.requestWorkspaceDiagnostic(deadline)]
+    for (const identifier of identifiers) requests.push(this.requestWorkspaceDiagnostic(deadline, identifier))
+    const settled = await Promise.allSettled(requests)
+    const successes = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === "fulfilled")
+    if (successes.length === 0) {
+      const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")
+      throw failure?.reason ?? new Error("Language server did not return workspace diagnostics")
+    }
+    const results = new Map<string, unknown[]>()
+    for (const success of successes) {
+      const report = record(success.value)
+      if (!Array.isArray(report?.items)) continue
+      for (const raw of report.items) {
+        const item = record(raw)
+        const uri = item?.uri
+        if (typeof uri !== "string") continue
+        const existing = results.get(uri) ?? []
+        existing.push(...normalizeDiagnostics(item?.items))
+        results.set(uri, existing)
+      }
+    }
+    return results
+  }
+
   private async requestPullDocument(uri: string, deadline: number, identifier?: string) {
+    return this.requestReport(
+      "textDocument/diagnostic",
+      {
+        ...(identifier ? { identifier } : {}),
+        textDocument: { uri },
+      },
+      deadline,
+    )
+  }
+
+  private async requestWorkspaceDiagnostic(deadline: number, identifier?: string) {
+    return this.requestReport(
+      "workspace/diagnostic",
+      {
+        ...(identifier ? { identifier } : {}),
+        previousResultIds: [],
+      },
+      deadline,
+    )
+  }
+
+  private async requestReport(method: string, params: unknown, deadline: number) {
     for (;;) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error(`No diagnostics from language server within timeout`)
       const requestTimeout = Math.min(DIAGNOSTICS_REQUEST_TIMEOUT_MS, remaining)
       try {
-        const result = await this.send(
-          "textDocument/diagnostic",
-          {
-            ...(identifier ? { identifier } : {}),
-            textDocument: { uri },
-          },
-          requestTimeout,
-        )
+        const result = await this.send(method, params, requestTimeout)
         const report = record(result)
         if (!report || !Array.isArray(report.items)) {
           throw new Error("Language server returned an invalid diagnostic report")

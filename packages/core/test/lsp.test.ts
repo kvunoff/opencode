@@ -308,6 +308,101 @@ it.live("notifies listeners when clients start and stop", () =>
   }),
 )
 
+it.live("waits for a dynamic pull registration that arrives after the first edit", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "late-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-late-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--register-late",
+          "--message=late dynamic diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "late dynamic diagnostic" }])
+  }),
+)
+
+it.live("debounces burst diagnostics to the freshest push", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "burst.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-burst",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), "--burst"],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "fake diagnostic" }])
+  }),
+)
+
+it.live("mode full merges workspace diagnostics", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "workspace.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-workspace",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--severity=1",
+          "--message=workspace diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file })).toEqual([])
+    const full = yield* service.diagnostics({ file, mode: "full" })
+    expect(full).toMatchObject([{ message: "workspace diagnostic", severity: 1 }])
+  }),
+)
+
+it.live("caches failed initialization briefly instead of respawning on every call", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "init-fail.fake")
+    const marker = path.join(location.directory, "init-fail.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-init-fail",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--init-failure=${marker}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const first = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.exit)
+    expect(first._tag).toBe("Failure")
+    const second = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.exit)
+    expect(second._tag).toBe("Failure")
+    expect(String(second)).toContain("failed to initialize")
+    const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+    expect(lines).toHaveLength(1)
+  }),
+)
+
 it.live("reports a readable error for unknown extensions", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

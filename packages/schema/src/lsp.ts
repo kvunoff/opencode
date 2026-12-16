@@ -64,6 +64,8 @@ export const DiagnosticsInput = Schema.Struct({
   file: Schema.String,
   /** Use this document text instead of reading the file, for example before writing or after formatting. */
   text: Schema.String.pipe(optional),
+  /** `full` also requests workspace diagnostics when the server supports them. */
+  mode: Schema.Literals(["document", "full"]).pipe(optional),
   timeoutMs: Schema.Number.pipe(optional),
 }).annotate({ identifier: "LSP.DiagnosticsInput" })
 export interface DiagnosticsInput extends Schema.Schema.Type<typeof DiagnosticsInput> {}

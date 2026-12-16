@@ -76,6 +76,7 @@ type Match = {
 }
 
 const SYMBOL_KINDS = new Set([5, 6, 7, 11, 12, 13, 14, 22, 23])
+const BROKEN_COOLDOWN_MS = 60_000
 
 const layer = Layer.effect(
   Service,
@@ -103,6 +104,7 @@ const layer = Layer.effect(
     })
     const clients = new Map<string, { client: Client; server: Schema.Server }>()
     const retired = new Set<Client>()
+    const broken = new Map<string, { readonly until: number; readonly error: Schema.Error }>()
     const listeners = new Set<() => void>()
     let lastServers = ""
     const changed = () => {
@@ -120,6 +122,7 @@ const layer = Layer.effect(
         clients.clear()
         for (const client of retired) client.dispose()
         retired.clear()
+        broken.clear()
       }),
     )
 
@@ -281,6 +284,11 @@ const layer = Layer.effect(
     const clientFor = (target: Match) =>
       Effect.gen(function* () {
         const key = `${target.server.name}\0${target.root}\0${JSON.stringify(target.server)}`
+        const recent = broken.get(key)
+        if (recent) {
+          if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
+          broken.delete(key)
+        }
         const existing = clients.get(key)
         if (existing?.client.usable) {
           return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
@@ -295,12 +303,32 @@ const layer = Layer.effect(
         let initialization = target.server.initialization
         if (prepare) {
           const prepared = yield* prepare(target.root).pipe(Effect.catch(() => Effect.succeed(undefined)))
-          if (!prepared) return undefined
+          if (!prepared) {
+            broken.set(key, {
+              until: Date.now() + BROKEN_COOLDOWN_MS,
+              error: new Schema.Error({
+                message: `Language server ${target.server.name} is not available`,
+                server: target.server.name,
+                file: target.file,
+              }),
+            })
+            return undefined
+          }
           command = prepared.command
           env = { ...target.server.env, ...prepared.env }
           initialization = { ...target.server.initialization, ...prepared.initialization }
         }
-        if (command.length === 0) return undefined
+        if (command.length === 0) {
+          broken.set(key, {
+            until: Date.now() + BROKEN_COOLDOWN_MS,
+            error: new Schema.Error({
+              message: `Language server ${target.server.name} is not available`,
+              server: target.server.name,
+              file: target.file,
+            }),
+          })
+          return undefined
+        }
         const client = new Client({
           command,
           root: target.root,
@@ -315,6 +343,17 @@ const layer = Layer.effect(
           },
           readFile,
           spawn,
+          onStateChange: changed,
+          onInitializeError: () => {
+            broken.set(key, {
+              until: Date.now() + BROKEN_COOLDOWN_MS,
+              error: new Schema.Error({
+                message: `Language server ${target.server.name} failed to initialize`,
+                server: target.server.name,
+                file: target.file,
+              }),
+            })
+          },
         })
         clients.set(key, { client, server: target.server })
         return { ok: true as const, target: { client, server: target.server, root: target.root, file: target.file } }
@@ -374,7 +413,9 @@ const layer = Layer.effect(
 
     const diagnostics = Effect.fn("LSP.diagnostics")(function* (input: Schema.DiagnosticsInput) {
       const list = yield* targets(input.file, { text: input.text })
-      const results = yield* runAll(list, (client) => client.check(input.file, { text: input.text, timeoutMs: input.timeoutMs }))
+      const results = yield* runAll(list, (client) =>
+        client.check(input.file, { text: input.text, timeoutMs: input.timeoutMs, mode: input.mode }),
+      )
       if (results.successes.length === 0) {
         const failure = results.failures[0]
         return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
@@ -542,6 +583,7 @@ const layer = Layer.effect(
       transform: (callback) =>
         state.transform((editor) => {
           callback(editor)
+          broken.clear()
           reconcile(editor.list())
           const next = editor
             .list()
@@ -553,7 +595,12 @@ const layer = Layer.effect(
           }
         }),
       reload: () =>
-        Effect.tap(state.reload(), () => Effect.sync(() => reconcile(state.get().servers))),
+        Effect.tap(state.reload(), () =>
+          Effect.sync(() => {
+            broken.clear()
+            reconcile(state.get().servers)
+          }),
+        ),
       onChange: (listener) =>
         Effect.sync(() => {
           listeners.add(listener)

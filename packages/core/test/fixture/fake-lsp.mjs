@@ -6,14 +6,19 @@ import fs from "node:fs"
 const args = process.argv.slice(2)
 const flag = (name) => args.includes(`--${name}`)
 const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
-const pullMode = flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
+const workspaceMode = value("workspace")
+const pullMode = workspaceMode || flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
+const lateRegistration = flag("register-late")
+const burst = flag("burst")
 const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
 const message = value("message") ?? "fake diagnostic"
 const hang = flag("hang")
 const errorMethod = value("error")
 const empty = flag("empty")
 const crashMarker = value("crash-marker")
+const initFailure = value("init-failure")
 const docs = new Map()
+let registered = false
 
 const send = (payload) => {
   const body = Buffer.from(JSON.stringify(payload))
@@ -69,10 +74,16 @@ function handle(message) {
   const method = message.method
   const params = message.params ?? {}
   if (method === "initialize") {
+    if (initFailure) {
+      fs.appendFileSync(initFailure, "spawned\n")
+      process.exit(1)
+    }
     respond(message.id, {
       capabilities: {
         textDocumentSync: 1,
-        ...(pullMode === "static" ? { diagnosticProvider: {} } : {}),
+        ...(pullMode === "static"
+          ? { diagnosticProvider: workspaceMode ? { workspaceDiagnostics: true } : {} }
+          : {}),
         definitionProvider: true,
         referencesProvider: true,
         hoverProvider: true,
@@ -82,7 +93,8 @@ function handle(message) {
         callHierarchyProvider: true,
       },
     })
-    if (pullMode === "dynamic") {
+    if (pullMode === "dynamic" && !lateRegistration) {
+      registered = true
       send({
         jsonrpc: "2.0",
         id: "register-1",
@@ -111,8 +123,44 @@ function handle(message) {
       }
     }
     docs.set(params.textDocument.uri, params.textDocument.text)
+    if (pullMode === "dynamic" && lateRegistration && !registered) {
+      registered = true
+      send({
+        jsonrpc: "2.0",
+        id: "register-1",
+        method: "client/registerCapability",
+        params: {
+          registrations: [
+            {
+              id: "pull-1",
+              method: "textDocument/diagnostic",
+              registerOptions: { identifier: "fake", workspaceDiagnostics: false },
+            },
+          ],
+        },
+      })
+      return
+    }
     if (pullMode) return
     if (hang) return
+    if (burst) {
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: {
+          uri: params.textDocument.uri,
+          diagnostics: [{ ...diagnosticsFor(params.textDocument.uri)[0], message: "partial diagnostic" }],
+        },
+      })
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: { uri: params.textDocument.uri, diagnostics: diagnosticsFor(params.textDocument.uri) },
+        })
+      }, 20)
+      return
+    }
     send({
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
@@ -140,7 +188,15 @@ function handle(message) {
     const uri = params.textDocument?.uri
     if (hang) return
     if (errorMethod === method) return error(message.id, method)
+    if (workspaceMode === "only") return respond(message.id, { kind: "full", items: [] })
     return respond(message.id, { kind: "full", items: diagnosticsFor(uri) })
+  }
+  if (method === "workspace/diagnostic") {
+    if (hang) return
+    if (errorMethod === method) return error(message.id, method)
+    return respond(message.id, {
+      items: [...docs.keys()].map((uri) => ({ uri, items: diagnosticsFor(uri) })),
+    })
   }
   if (errorMethod === method) return error(message.id, method)
   if (method === "textDocument/definition") return respond(message.id, locationFor(params.textDocument.uri))
