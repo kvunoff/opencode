@@ -532,8 +532,6 @@ export type LSPPosition = {
   character: number | "Infinity" | "-Infinity" | "NaN"
 }
 
-export type LSPPosition1 = { line: number; character: number }
-
 export type ConfigModelShort = string
 
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
@@ -1375,8 +1373,6 @@ export type LSPStatus = {
 }
 
 export type LSPRange = { start: LSPPosition; end: LSPPosition }
-
-export type LSPRange1 = { start: LSPPosition1; end: LSPPosition1 }
 
 export type ConfigModelCapabilities = {
   tools?: boolean
@@ -2857,7 +2853,7 @@ export type LSPDiagnostic = {
   message: string
 }
 
-export type LSPSymbol = { name: string; kind: number; location: { uri: string; range: LSPRange1 } }
+export type LSPSymbol = { name: string; kind: number; location: { uri: string; range?: LSPRange } }
 
 export type SessionInboxMove = {
   id: SessionMessageID

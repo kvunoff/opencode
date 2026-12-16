@@ -69,10 +69,11 @@ export interface Status extends Schema.Schema.Type<typeof Status> {}
 
 export const Symbol = Schema.Struct({
   name: Schema.String,
-  kind: Schema.Number,
+  kind: Schema.Finite,
   location: Schema.Struct({
     uri: Schema.String,
-    range: Range,
+    /** Missing for LSP 3.17 workspace symbols that carry only a URI. */
+    range: Range.pipe(optional),
   }),
 }).annotate({ identifier: "LSP.Symbol" })
 export interface Symbol extends Schema.Schema.Type<typeof Symbol> {}

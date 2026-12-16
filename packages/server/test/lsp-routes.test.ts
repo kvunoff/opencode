@@ -1,5 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { expect } from "bun:test"
 import { Effect, Schedule } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -15,6 +16,21 @@ it.live(
       const tmp = yield* tmpdirScoped()
       const project = path.join(tmp.path, "project")
       const global = path.join(tmp.path, "config")
+      const fakeSymbols = [
+        {
+          name: "fakeWorkspaceSymbol:Search",
+          kind: 12,
+          location: {
+            uri: pathToFileURL(path.join(project, "sample.fake")).href,
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          },
+        },
+        {
+          name: "uriOnlySymbol",
+          kind: 12,
+          location: { uri: pathToFileURL(path.join(project, "sample.fake")).href },
+        },
+      ]
       yield* Effect.promise(async () => {
         await fs.mkdir(project, { recursive: true })
         await fs.mkdir(global, { recursive: true })
@@ -30,6 +46,7 @@ it.live(
                   fakeLsp,
                   "--severity=1",
                   "--message=route diagnostic",
+                  "--workspace-symbols=" + Buffer.from(JSON.stringify(fakeSymbols)).toString("base64"),
                 ],
                 extensions: [".fake"],
               },
@@ -79,9 +96,12 @@ it.live(
         file: "sample.fake",
       })
       expect(symbols.status).toBe(200)
-      expect((symbols.body as { data: unknown }).data).toMatchObject([
-        { name: "fakeWorkspaceSymbol:Search", kind: 12 },
+      const symbolData = (symbols.body as { data: Array<{ location: { range?: unknown } }> }).data
+      expect(symbolData).toMatchObject([
+        { name: "fakeWorkspaceSymbol:Search", kind: 12, location: { range: { start: { line: 0 } } } },
+        { name: "uriOnlySymbol", kind: 12, location: { uri: expect.any(String) } },
       ])
+      expect(symbolData[1]?.location.range).toBeUndefined()
 
       const missing = yield* request("/api/experimental/lsp/diagnostics", { file: "missing.unknown" })
       expect(missing.status).toBe(503)

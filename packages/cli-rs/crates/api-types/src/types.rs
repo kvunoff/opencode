@@ -14081,13 +14081,14 @@ pub struct ExperimentalLspWorkspaceSymbolInput {
     pub file: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LSPSymbolLocation {
     pub uri: String,
-    pub range: LSPRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<LSPRange>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LSPSymbol {
     pub name: String,
     #[serde(serialize_with = "crate::ser::number")]
