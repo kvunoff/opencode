@@ -1769,6 +1769,14 @@ export function createData(config: CreateDataInput) {
     },
     invalidate: (ref?: LocationRef) => flagResource.invalidate(canonicalRef(ref ?? defaultLocation())),
   }
+  const lspStatus = locationResource("lspStatus", (location) =>
+    api()
+      .experimental.lsp.status({ location })
+      .catch((error) => {
+        if (!missingEndpoint(error)) throw error
+        return { location: { directory: location.directory }, data: [] }
+      }),
+  )
   const shells = locationResource("shell", async (location) => {
     const response = await api().shell.list({ location })
     const ref = { directory: response.location.directory }
@@ -2583,7 +2591,7 @@ export function createData(config: CreateDataInput) {
       })),
       integration: locationResource("integration", (location) => api().integration.list({ location })),
       lsp: {
-        status: locationResource("lspStatus", (location) => api().experimental.lsp.status({ location })),
+        status: lspStatus,
       },
       mcp: {
         server: locationResource("mcpServer", (location) => api().mcp.list({ location })),

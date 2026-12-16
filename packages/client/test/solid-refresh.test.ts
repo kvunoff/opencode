@@ -270,6 +270,33 @@ test("syncs LSP status with the location and refreshes it once lsp.updated settl
   }
 })
 
+test("tolerates a server without the experimental LSP status route", async () => {
+  const location = { directory: "/project" }
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init)
+      const url = new URL(request.url)
+      if (url.pathname === "/api/experimental/lsp/status") return new Response(null, { status: 404 })
+      return Response.json({ location, data: [] })
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    data: createData({
+      api: () => api,
+      directory: location.directory,
+      event: { on: () => () => {}, listen: () => () => {} },
+    }),
+    dispose,
+  }))
+  try {
+    await setup.data.location.lsp.status.sync(location)
+    expect(setup.data.location.lsp.status.list(location)).toEqual([])
+  } finally {
+    setup.dispose()
+  }
+})
+
 test("invalidations that land before a queued reload starts are absorbed by it", async () => {
   const pending: Array<PromiseWithResolvers<Response>> = []
   const location = { directory: "/project" }
