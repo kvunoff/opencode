@@ -1,12 +1,23 @@
 export * as LspTool from "./lsp.js"
 
 import type { Context } from "@opencode/plugin/effect/plugin"
+import { ToolFailure } from "@opencode/ai/effect"
+import { isRecord } from "@opencode/util/record"
 import { Effect, Schema } from "effect"
 import { FileAccess } from "../../file-access.js"
 import { Lsp } from "../../lsp.js"
 import { Permission } from "../../permission.js"
-import { toolFailure } from "../runtime.js"
 import DESCRIPTION from "../lsp.txt"
+
+const failureMessage = (error: unknown) =>
+  error instanceof Error
+    ? error.message
+    : isRecord(error) && typeof error.message === "string"
+      ? error.message
+      : String(error)
+
+const toolFailure = (error: unknown) =>
+  error instanceof ToolFailure ? error : new ToolFailure({ message: failureMessage(error), error })
 
 export const name = "lsp"
 
@@ -26,13 +37,13 @@ export type Operation = (typeof operations)[number]
 export const Input = Schema.Struct({
   operation: Schema.Literals(operations).annotate({ description: "The LSP operation to perform" }),
   filePath: Schema.String.annotate({ description: "The absolute or relative path to the file" }),
-  line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
-    description: "The line number (1-based, as shown in editors)",
+  line: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))).annotate({
+    description: "The line number (1-based, as shown in editors). Required for position operations.",
   }),
-  character: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
-    description: "The character offset (1-based, as shown in editors)",
+  character: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))).annotate({
+    description: "The character offset (1-based, as shown in editors). Required for position operations.",
   }),
-  query: Schema.optional(Schema.String).annotate({
+  query: Schema.optional(Schema.NullOr(Schema.String)).annotate({
     description: "Search query for workspaceSymbol. Empty string requests all symbols.",
   }),
 })
@@ -57,8 +68,16 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              const positional =
+                input.operation !== "documentSymbol" && input.operation !== "workspaceSymbol"
+              if (positional && (input.line === undefined || input.character === undefined)) {
+                return yield* new ToolFailure({
+                  message: `${input.operation} requires line and character (1-based).`,
+                })
+              }
+              const line = input.line ?? 1
+              const character = input.character ?? 1
               const target = yield* access.resolve({ path: input.filePath, kind: "file" })
-              yield* access.authorizeExternal([target], context)
               const file = target.absolute
               const metadata =
                 input.operation === "workspaceSymbol"
@@ -68,8 +87,8 @@ export const Plugin = {
                     : {
                         operation: input.operation,
                         filePath: file,
-                        line: input.line,
-                        character: input.character,
+                        line,
+                        character,
                       }
               yield* permission.assert({
                 action: "lsp",
@@ -79,7 +98,7 @@ export const Plugin = {
                 ...Permission.invocation(context),
               })
               const result = yield* (() => {
-                const position = { file, line: input.line, character: input.character }
+                const position = { file, line, character }
                 switch (input.operation) {
                   case "goToDefinition":
                     return lsp.definition(position)
@@ -90,7 +109,7 @@ export const Plugin = {
                   case "documentSymbol":
                     return lsp.documentSymbol({ file })
                   case "workspaceSymbol":
-                    return lsp.workspaceSymbol({ query: input.query ?? "", file })
+                    return Effect.andThen(lsp.touch(file), lsp.workspaceSymbol({ query: input.query ?? "" }))
                   case "goToImplementation":
                     return lsp.implementation(position)
                   case "prepareCallHierarchy":
@@ -109,7 +128,7 @@ export const Plugin = {
                 output: empty ? `No results found for ${input.operation}` : JSON.stringify(result, null, 2),
                 metadata: { result },
               }
-            }).pipe(Effect.mapError(toolFailure(`Unable to run LSP ${input.operation}`))),
+            }).pipe(Effect.mapError(toolFailure)),
         }),
       )
       .pipe(Effect.orDie)

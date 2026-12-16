@@ -74,6 +74,18 @@ const call = (name: string, input: unknown, id = "call-lsp") => ({
   call: { type: "tool-call" as const, id, name, input },
 })
 
+const jsonFlag = (name: string, value: unknown) =>
+  `--${name}=${Buffer.from(JSON.stringify(value)).toString("base64")}`
+
+const rawToolFailure = (registry: Tool.Interface, input: Parameters<Tool.Snapshot["execute"]>[0]) =>
+  registry.snapshot().pipe(
+    Effect.flatMap((tools) => tools.execute(input)),
+    Effect.match({
+      onFailure: (error) => error.message,
+      onSuccess: () => undefined,
+    }),
+  )
+
 const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
 function makeFixture(options: { readonly denyLsp?: boolean } = {}) {
@@ -193,6 +205,171 @@ describe("LspTool", () => {
     }),
   )
 
+  it.live("allows symbol operations without positions and rejects missing positions for positioned operations", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const file = path.join(tmp.path, "sample.fake")
+      return Effect.promise(() => fs.writeFile(file, "x")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand())
+              const document = yield* executeTool(
+                registry,
+                call("lsp", { operation: "documentSymbol", filePath: "sample.fake" }, "call-document-symbol"),
+              )
+              expect(document.status).toBe("completed")
+              const workspace = yield* executeTool(
+                registry,
+                call(
+                  "lsp",
+                  { operation: "workspaceSymbol", filePath: "sample.fake", query: null },
+                  "call-workspace-symbol",
+                ),
+              )
+              expect(workspace.status).toBe("completed")
+              if (workspace.status === "completed") expect(workspace.output).not.toContain("No results found")
+              expect(
+                yield* rawToolFailure(
+                  registry,
+                  call("lsp", { operation: "hover", filePath: "sample.fake" }, "call-missing-position"),
+                ),
+              ).toBe("hover requires line and character (1-based).")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("preserves concrete LSP failure messages", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      return Effect.promise(async () => {
+        await fs.writeFile(path.join(tmp.path, "sample.fake"), "x")
+        await fs.writeFile(path.join(tmp.path, "sample.md"), "x")
+      }).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--error=textDocument/hover"))
+              expect(
+                yield* rawToolFailure(
+                  registry,
+                  call("lsp", { operation: "hover", filePath: "missing.fake", line: 1, character: 1 }, "call-missing"),
+                ),
+              ).toContain("File not found:")
+              expect(
+                yield* rawToolFailure(
+                  registry,
+                  call("lsp", { operation: "hover", filePath: "sample.md", line: 1, character: 1 }, "call-extension"),
+                ),
+              ).toContain("No language server handles .md")
+              expect(
+                yield* rawToolFailure(
+                  registry,
+                  call("lsp", { operation: "hover", filePath: "sample.fake", line: 1, character: 1 }, "call-lsp-error"),
+                ),
+              ).toBe("fake textDocument/hover error")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("reports external files as outside the workspace without requesting external permission", () =>
+    withTempDir((project) =>
+      withTempDir((outside) => {
+        const fixture = makeFixture()
+        return Effect.promise(() => fs.writeFile(path.join(outside.path, "standalone.fake"), "x")).pipe(
+          Effect.andThen(
+            withTool(project.path, fixture, ({ registry, lsp }) =>
+              Effect.gen(function* () {
+                yield* registerFake(lsp, fakeCommand())
+                const failure = yield* rawToolFailure(
+                  registry,
+                  call(
+                    "lsp",
+                    {
+                      operation: "hover",
+                      filePath: path.join(outside.path, "standalone.fake"),
+                      line: 1,
+                      character: 1,
+                    },
+                    "call-external",
+                  ),
+                )
+                expect(failure).toContain("File is outside the workspace:")
+                expect(fixture.assertions.filter((item) => item.action === "external_directory")).toEqual([])
+                expect(fixture.assertions).toMatchObject([{ action: "lsp" }])
+              }),
+            ),
+          ),
+        )
+      }),
+    ),
+  )
+
+  it.live("workspaceSymbol gathers results from every active language server", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      return Effect.promise(async () => {
+        await fs.writeFile(path.join(tmp.path, "first.fake"), "x")
+        await fs.writeFile(path.join(tmp.path, "second.fake2"), "x")
+      }).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* lsp.transform((editor) => {
+                editor.set({
+                  name: "fake-one",
+                  command: fakeCommand(),
+                  extensions: [".fake"],
+                })
+                editor.set({
+                  name: "fake-two",
+                  command: [
+                    process.execPath,
+                    fakeLsp,
+                    jsonFlag("workspace-symbols", [
+                      {
+                        name: "secondWorkspaceSymbol",
+                        kind: 10,
+                        location: {
+                          uri: "file:///workspace/second.fake",
+                          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+                        },
+                      },
+                    ]),
+                  ],
+                  extensions: [".fake2"],
+                })
+              })
+              const started = yield* executeTool(
+                registry,
+                call("lsp", { operation: "hover", filePath: "second.fake2", line: 1, character: 1 }, "call-second"),
+              )
+              expect(started.status).toBe("completed")
+              const settled = yield* executeTool(
+                registry,
+                call(
+                  "lsp",
+                  { operation: "workspaceSymbol", filePath: "first.fake", line: 1, character: 1, query: "sym" },
+                  "call-workspace-symbol",
+                ),
+              )
+              expect(settled.status).toBe("completed")
+              if (settled.status !== "completed") return
+              expect(settled.output).toContain("fakeWorkspaceSymbol:sym")
+              expect(settled.output).toContain("secondWorkspaceSymbol")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("registers tool permission and rejects a denied lsp action", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture({ denyLsp: true })
@@ -209,6 +386,7 @@ describe("LspTool", () => {
                 call("lsp", { operation: "hover", filePath: "sample.fake", line: 1, character: 1 }, "call-denied"),
               )
               expect(settled.status).toBe("error")
+              expect(settled.error?.message).toContain("Permission denied: lsp")
               expect(fixture.assertions).toMatchObject([{ action: "lsp", resources: ["*"], save: ["*"] }])
             }),
           ),

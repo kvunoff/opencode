@@ -77,7 +77,47 @@ type Match = {
   readonly file: string
 }
 
-const SYMBOL_KINDS = new Set([5, 6, 7, 11, 12, 13, 14, 22, 23])
+const MAX_WORKSPACE_SYMBOLS = 100
+const MAX_IMPLEMENTATION_LOCATIONS = 100
+
+function workspaceSymbols(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return []
+    const item = entry as Record<string, unknown>
+    if (typeof item.name !== "string" || typeof item.kind !== "number" || !Number.isFinite(item.kind)) return []
+    const location = item.location
+    if (!location || typeof location !== "object" || Array.isArray(location)) return []
+    if (typeof (location as Record<string, unknown>).uri !== "string") return []
+    return [{ item, name: item.name }]
+  })
+}
+
+function workspaceSymbolKey(item: Record<string, unknown>) {
+  const location = item.location as Record<string, unknown>
+  return JSON.stringify([item.name, item.kind, location.uri, location.range])
+}
+
+function workspaceSymbolRank(name: string, query: string) {
+  if (!query) return 0
+  const value = name.toLowerCase()
+  const needle = query.toLowerCase()
+  if (value === needle) return 0
+  if (value.startsWith(needle)) return 1
+  if (value.includes(needle)) return 2
+  return 3
+}
+
+function uniqueValues<T>(items: readonly T[]): T[] {
+  const seen = new Set<string>()
+  return items.filter((item) => {
+    const key = JSON.stringify(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 const BROKEN_COOLDOWN_MS = 60_000
 
 const layer = Layer.effect(
@@ -494,7 +534,8 @@ const layer = Layer.effect(
     })
 
     const implementation = Effect.fn("LSP.implementation")(function* (input: Schema.PositionInput) {
-      return (yield* reference(input, "textDocument/implementation", (value) => value)) as readonly Schema.Location[]
+      const results = (yield* reference(input, "textDocument/implementation", (value) => value)) as readonly Schema.Location[]
+      return uniqueValues(results).slice(0, MAX_IMPLEMENTATION_LOCATIONS)
     })
 
     const hover = Effect.fn("LSP.hover")(function* (input: Schema.PositionInput) {
@@ -542,12 +583,14 @@ const layer = Layer.effect(
     const workspaceSymbol = Effect.fn("LSP.workspaceSymbol")(function* (input: WorkspaceSymbolInput) {
       const list = input.file
         ? yield* targets(input.file)
-        : [...clients.values()].map((entry) => ({
-            client: entry.client,
-            server: entry.server,
-            root: entry.client.root,
-            file: paths.join(location.directory, "workspace-symbol"),
-          }))
+        : [...clients.values()]
+            .filter((entry) => entry.client.usable)
+            .map((entry) => ({
+              client: entry.client,
+              server: entry.server,
+              root: entry.client.root,
+              file: paths.join(location.directory, "workspace-symbol"),
+            }))
       if (list.length === 0) {
         return yield* Effect.fail(new Schema.Error({ message: "No language server available" }))
       }
@@ -556,16 +599,20 @@ const layer = Layer.effect(
         const failure = results.failures[0]
         return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
       }
-      return results.successes.flatMap((value) => {
-        if (!Array.isArray(value)) return []
-        return value
-          .filter((item) => {
-            if (!item || typeof item !== "object") return false
-            const kind = (item as Record<string, unknown>).kind
-            return typeof kind === "number" && SYMBOL_KINDS.has(kind)
-          })
-          .slice(0, 10)
-      })
+      const seen = new Set<string>()
+      const symbols: { readonly item: Record<string, unknown>; readonly order: number; readonly rank: number }[] = []
+      for (const value of results.successes) {
+        for (const { item, name } of workspaceSymbols(value)) {
+          const key = workspaceSymbolKey(item)
+          if (seen.has(key)) continue
+          seen.add(key)
+          symbols.push({ item, order: symbols.length, rank: workspaceSymbolRank(name, input.query) })
+        }
+      }
+      return symbols
+        .toSorted((a, b) => a.rank - b.rank || a.order - b.order)
+        .slice(0, MAX_WORKSPACE_SYMBOLS)
+        .map((entry) => entry.item)
     })
 
     const callHierarchy = (

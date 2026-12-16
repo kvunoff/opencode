@@ -14,6 +14,8 @@ import { testEffect } from "./lib/effect"
 import { host } from "./plugin/host"
 
 const decode = Schema.decodeUnknownSync(Info)
+const jsonFlag = (name: string, value: unknown) =>
+  `--${name}=${Buffer.from(JSON.stringify(value)).toString("base64")}`
 
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Location.node, Lsp.node]), [Location.node.replace(tempLocationLayer)]),
@@ -160,6 +162,94 @@ it.live("runs navigation and call hierarchy operations", () =>
     ])
     expect(yield* service.incomingCalls({ file, line: 1, character: 1 })).toHaveLength(1)
     expect(yield* service.outgoingCalls({ file, line: 1, character: 1 })).toHaveLength(1)
+  }),
+)
+
+it.live("keeps every workspace symbol kind and deduplicates locations", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "symbols.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const symbols = [
+      { name: "Endpoint", kind: 10, location: { uri: "file:///workspace/a.fake", range } },
+      { name: "logfmt", kind: 2, location: { uri: "file:///workspace/b.fake", range } },
+      { name: "field", kind: 8, location: { uri: "file:///workspace/c.fake", range } },
+      { name: "ChartPoints", kind: 26, location: { uri: "file:///workspace/d.fake", range } },
+      { name: "Endpoint", kind: 10, location: { uri: "file:///workspace/a.fake", range } },
+    ]
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-symbol-kinds",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), jsonFlag("workspace-symbols", symbols)],
+        extensions: [".fake"],
+      }),
+    )
+    const result = yield* service.workspaceSymbol({ query: "", file })
+    expect((result as Array<{ name: string; kind: number }>).map(({ name, kind }) => [name, kind])).toEqual([
+      ["Endpoint", 10],
+      ["logfmt", 2],
+      ["field", 8],
+      ["ChartPoints", 26],
+    ])
+  }),
+)
+
+it.live("ranks exact and prefix workspace symbols before fuzzy matches and caps the list", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "symbols.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const symbols = [
+      ...Array.from({ length: 99 }, (_, index) => ({
+        name: `fuzzy_${index}`,
+        kind: 12,
+        location: { uri: `file:///workspace/fuzzy_${index}.fake`, range },
+      })),
+      { name: "needle_prefix", kind: 12, location: { uri: "file:///workspace/prefix.fake", range } },
+      { name: "needle", kind: 10, location: { uri: "file:///workspace/needle.fake", range } },
+      { name: "needle", kind: 10, location: { uri: "file:///workspace/needle.fake", range } },
+    ]
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-symbol-limit",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), jsonFlag("workspace-symbols", symbols)],
+        extensions: [".fake"],
+      }),
+    )
+    const result = yield* service.workspaceSymbol({ query: "needle", file })
+    const names = (result as Array<{ name: string }>).map((item) => item.name)
+    expect(names).toHaveLength(100)
+    expect(names.slice(0, 2)).toEqual(["needle", "needle_prefix"])
+    expect(names.filter((name) => name === "needle")).toHaveLength(1)
+  }),
+)
+
+it.live("deduplicates and caps implementation locations", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "impl.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const locations = Array.from({ length: 120 }, (_, index) => ({
+      uri: `file:///workspace/impl_${index}.fake`,
+      range,
+    }))
+    locations.push(locations[0]!)
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-implementation",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), jsonFlag("implementations", locations)],
+        extensions: [".fake"],
+      }),
+    )
+    const result = yield* service.implementation({ file, line: 1, character: 1 })
+    expect(result).toHaveLength(100)
+    expect(new Set(result.map((item) => item.uri)).size).toBe(100)
   }),
 )
 

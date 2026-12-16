@@ -115,15 +115,18 @@ ERROR [12:5] Type 'string' is not assignable to type 'number'.
 Unavailable servers and timeouts never fail a file edit; they are treated as
 having no diagnostics for that mutation.
 
-The `lsp` tool supports these operations, with one-based line and character
-positions:
+The `lsp` tool supports these operations:
 
 - `goToDefinition`, `findReferences`, `goToImplementation`
 - `hover`
 - `documentSymbol`, `workspaceSymbol` (optional `query`)
 - `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`
 
-The tool uses the `lsp` permission action. To require approval before navigation:
+Position operations require one-based `line` and `character`; `documentSymbol` and
+`workspaceSymbol` need only `filePath`. `workspaceSymbol` starts the matching
+language server for `filePath` and searches all active language servers. The tool
+works with files inside the workspace. The tool uses the `lsp` permission action.
+To require approval before navigation:
 
 ```jsonc
 {

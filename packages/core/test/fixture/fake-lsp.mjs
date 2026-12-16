@@ -10,6 +10,12 @@ const workspaceMode = value("workspace")
 const pullMode = workspaceMode || flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
 const lateRegistration = flag("register-late")
 const burst = flag("burst")
+const jsonValue = (name) => {
+  const raw = value(name)
+  return raw ? JSON.parse(Buffer.from(raw, "base64").toString("utf8")) : undefined
+}
+const workspaceSymbols = jsonValue("workspace-symbols")
+const implementations = jsonValue("implementations")
 const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
 const message = value("message") ?? "fake diagnostic"
 const hang = flag("hang")
@@ -203,7 +209,9 @@ function handle(message) {
   if (errorMethod === method) return error(message.id, method)
   if (method === "textDocument/definition") return respond(message.id, locationFor(params.textDocument.uri))
   if (method === "textDocument/references") return respond(message.id, locationFor(params.textDocument.uri))
-  if (method === "textDocument/implementation") return respond(message.id, locationFor(params.textDocument.uri))
+  if (method === "textDocument/implementation") {
+    return respond(message.id, implementations ?? locationFor(params.textDocument.uri))
+  }
   if (method === "textDocument/hover") return respond(message.id, { contents: "fake hover" })
   if (method === "textDocument/documentSymbol") {
     return respond(message.id, [
@@ -216,6 +224,7 @@ function handle(message) {
     ])
   }
   if (method === "workspace/symbol") {
+    if (workspaceSymbols) return respond(message.id, workspaceSymbols)
     return respond(message.id, [
       {
         name: `fakeWorkspaceSymbol:${params.query ?? ""}`,
