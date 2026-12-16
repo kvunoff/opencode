@@ -443,7 +443,9 @@ describe("LSP diagnostics in mutation tools", () => {
           if (settled.status !== "completed") return
           expect(settled.output).toContain("LSP errors detected in this file, please fix:")
           expect(settled.output).toContain("ERROR [1:1] broken code")
-          expect(settled.metadata?.diagnostics).toMatchObject([{ message: "broken code", severity: 1 }])
+          expect(settled.metadata?.diagnostics).toMatchObject({
+            "broken.fake": [{ message: "broken code", severity: 1 }],
+          })
         }),
       )
     }),
@@ -496,6 +498,9 @@ describe("LSP diagnostics in mutation tools", () => {
               if (settled.status !== "completed") return
               expect(settled.output).toContain("Edited edit.fake (1 replacement)")
               expect(settled.output).toContain("ERROR [1:1] edit problem")
+              expect(settled.metadata?.diagnostics).toMatchObject({
+                "edit.fake": [{ message: "edit problem", severity: 1 }],
+              })
             }),
           ),
         ),
@@ -509,13 +514,25 @@ describe("LSP diagnostics in mutation tools", () => {
       return withTool(tmp.path, fixture, ({ registry, lsp }) =>
         Effect.gen(function* () {
           yield* registerFake(lsp, fakeCommand("--severity=1", "--message=patch problem"))
-          const patch = ["*** Begin Patch", "*** Add File: added.fake", "+bad", "*** End Patch"].join("\n")
+          const patch = [
+            "*** Begin Patch",
+            "*** Add File: added.fake",
+            "+bad",
+            "*** Add File: nested/second.fake",
+            "+bad",
+            "*** End Patch",
+          ].join("\n")
           const settled = yield* executeTool(registry, call("patch", { patchText: patch }, "call-patch"))
           expect(settled.status).toBe("completed")
           if (settled.status !== "completed") return
           const content = settled.content?.map((item) => (item.type === "text" ? item.text : "")).join("") ?? ""
           expect(content).toContain("A added.fake")
+          expect(content).toContain("A nested/second.fake")
           expect(content).toContain("ERROR [1:1] patch problem")
+          expect(settled.metadata?.diagnostics).toMatchObject({
+            "added.fake": [{ message: "patch problem", severity: 1 }],
+            "nested/second.fake": [{ message: "patch problem", severity: 1 }],
+          })
         }),
       )
     }),

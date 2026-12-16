@@ -26348,26 +26348,14 @@
         "type": "object",
         "properties": {
           "line": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "string",
-                "enum": ["Infinity", "-Infinity", "NaN"]
-              }
-            ]
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
           },
           "character": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "string",
-                "enum": ["Infinity", "-Infinity", "NaN"]
-              }
-            ]
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
           }
         },
         "required": ["line", "character"],
@@ -26434,15 +26422,7 @@
             "type": "string"
           },
           "kind": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "string",
-                "enum": ["Infinity", "-Infinity", "NaN"]
-              }
-            ]
+            "type": "number"
           },
           "location": {
             "type": "object",
@@ -26454,7 +26434,7 @@
                 "$ref": "#/components/schemas/LSP.Range"
               }
             },
-            "required": ["uri", "range"],
+            "required": ["uri"],
             "additionalProperties": false
           }
         },

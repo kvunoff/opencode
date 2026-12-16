@@ -30,6 +30,7 @@ export interface Options {
   readonly spawn: (input: SpawnInput) => Promise<Session>
   readonly onStateChange?: () => void
   readonly onInitializeError?: () => void
+  readonly onDispose?: () => void
 }
 
 export interface CheckOptions {
@@ -212,6 +213,7 @@ export class Client {
   private readonly spawn: (input: SpawnInput) => Promise<Session>
   private readonly onStateChange?: () => void
   private readonly onInitializeError?: () => void
+  private readonly onDispose?: () => void
   private session: Session | null = null
   private readonly state = { buffer: Buffer.alloc(0) }
   private nextId = 1
@@ -249,6 +251,7 @@ export class Client {
     this.spawn = options.spawn
     this.onStateChange = options.onStateChange
     this.onInitializeError = options.onInitializeError
+    this.onDispose = options.onDispose
   }
 
   private notifyState() {
@@ -324,18 +327,29 @@ export class Client {
     this.session = null
     this.pushDiagnostics.clear()
     this.pullDiagnostics.clear()
+    this.published.clear()
+    this.opened.clear()
+    this.registrations.clear()
+    this.registrationListeners.clear()
+    this.diagnosticListeners.clear()
+    this.state.buffer = Buffer.alloc(0)
     this.fail(new Error("language server disposed"), { keepDead: true })
     if (session) {
       this.notifyState()
       const timer = setTimeout(() => session.kill(), SHUTDOWN_GRACE_MS)
       ;(timer as { unref?: () => void }).unref?.()
     }
+    try {
+      this.onDispose?.()
+    } catch {
+      // Disposal observers must not break cleanup.
+    }
   }
 
   retire() {
-    if (this.retired || this.dead) return
+    if (this.retired) return
     this.retired = true
-    if (this.active === 0) this.dispose()
+    if (this.active === 0 || this.dead) this.dispose()
   }
 
   private async use<T>(operation: () => Promise<T>) {
@@ -546,6 +560,9 @@ export class Client {
   }
 
   private async positionFile(file: string, line: number, character: number, text?: string) {
+    if (!Number.isInteger(line) || !Number.isInteger(character)) {
+      throw new Error(`Position line and character must be integers for ${file}`)
+    }
     await this.initializeSession()
     await this.syncDocument(file, text)
     const open = this.opened.get(this.uri(file))

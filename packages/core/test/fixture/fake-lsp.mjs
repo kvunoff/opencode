@@ -18,6 +18,8 @@ const jsonValue = (name) => {
 }
 const workspaceSymbols = jsonValue("workspace-symbols")
 const implementations = jsonValue("implementations")
+const definitions = jsonValue("definitions")
+const referenceItems = jsonValue("references")
 const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
 const message = value("message") ?? "fake diagnostic"
 const hang = flag("hang")
@@ -243,8 +245,8 @@ function handle(message) {
     })
   }
   if (errorMethod === method) return error(message.id, method)
-  if (method === "textDocument/definition") return respond(message.id, locationFor(params.textDocument.uri))
-  if (method === "textDocument/references") return respond(message.id, locationFor(params.textDocument.uri))
+  if (method === "textDocument/definition") return respond(message.id, definitions ?? locationFor(params.textDocument.uri))
+  if (method === "textDocument/references") return respond(message.id, referenceItems ?? locationFor(params.textDocument.uri))
   if (method === "textDocument/implementation") {
     return respond(message.id, implementations ?? locationFor(params.textDocument.uri))
   }

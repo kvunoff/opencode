@@ -9,8 +9,10 @@ export * as WriteTool from "./write.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
 import { Effect, Option, Schema } from "effect"
+import { FileAccess } from "../../file-access.js"
 import { FileWrite } from "../../file-write.js"
 import { Flag } from "../../flag.js"
+import { Environment } from "../../environment/index.js"
 import { Lsp } from "../../lsp.js"
 import { Diagnostic } from "../../lsp/diagnostic.js"
 
@@ -34,8 +36,10 @@ export type Output = typeof Output.Type
 export const Plugin = {
   id: "opencode.tool.write",
   effect: Effect.fn("WriteTool.Plugin")(function* (ctx: Context) {
+    const access = yield* FileAccess.Service
     const fileWrite = yield* FileWrite.Service
     const flags = yield* Flag.Service
+    const environment = yield* Environment.Service
     const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
@@ -58,12 +62,14 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              const target = yield* access.resolve({ path: input.path, kind: "file" })
+              const local = target.environment.id === environment.id
               const written = yield* fileWrite.write(input, context)
               let output = `${written.existed ? "Wrote" : "Created"} file successfully: ${written.resource}`
-              const issues = yield* Diagnostic.collect(lsp, { file: written.target })
+              const issues = local ? yield* Diagnostic.collect(lsp, { file: written.target }) : []
               const block = Diagnostic.report(written.target, issues)
               if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
-              const all = yield* Diagnostic.collectAll(lsp)
+              const all = local ? yield* Diagnostic.collectAll(lsp) : {}
               let otherCount = 0
               for (const [file, list] of Object.entries(all)) {
                 if (file === written.target) continue
@@ -75,7 +81,7 @@ export const Plugin = {
               }
               return {
                 output,
-                ...(issues.length > 0 ? { metadata: { diagnostics: issues } } : {}),
+                ...(issues.length > 0 ? { metadata: { diagnostics: { [input.path]: issues } } } : {}),
               }
             }).pipe(Effect.mapError((error) => new ToolFailure({ message: `Unable to write ${input.path}`, error }))),
         }),

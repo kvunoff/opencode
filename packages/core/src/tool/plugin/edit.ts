@@ -10,6 +10,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
 import { Effect, Option, Schema } from "effect"
 import { Flag } from "../../flag.js"
+import { Environment } from "../../environment/index.js"
 import { toolFailure } from "../runtime.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileWrite } from "../../file-write.js"
@@ -281,6 +282,7 @@ export const Plugin = {
     const fileWrite = yield* FileWrite.Service
     const permission = yield* Permission.Service
     const flags = yield* Flag.Service
+    const environment = yield* Environment.Service
     const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
@@ -382,13 +384,19 @@ export const Plugin = {
                 preview && result.resource === target.resource && formatted === replaced
                   ? preview
                   : fileDiff(result.resource, source, formatted)
-              const issues = yield* Diagnostic.collect(lsp, { file: target.absolute, text: formatted })
+              const issues =
+                target.environment.id === environment.id
+                  ? yield* Diagnostic.collect(lsp, { file: target.absolute, text: formatted })
+                  : []
               const block = Diagnostic.report(target.absolute, issues)
               let output = `Edited ${result.resource} (${replacements} replacement${replacements === 1 ? "" : "s"})`
               if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
               return {
                 output,
-                metadata: { files: [diff], ...(issues.length > 0 ? { diagnostics: issues } : {}) },
+                metadata: {
+                  files: [diff],
+                  ...(issues.length > 0 ? { diagnostics: { [input.path]: issues } } : {}),
+                },
               }
             }).pipe(fileMutation.withLock([input.path]), Effect.mapError(toolFailure(`Unable to edit ${input.path}`)))
           },

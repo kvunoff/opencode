@@ -2482,8 +2482,8 @@ declare module "opencode:plugin" {
   }
 
   export type LSPPosition = {
-    line: number | "Infinity" | "-Infinity" | "NaN"
-    character: number | "Infinity" | "-Infinity" | "NaN"
+    line: number
+    character: number
   }
 
   export type LSPRange = {
@@ -2504,10 +2504,10 @@ declare module "opencode:plugin" {
 
   export type LSPSymbol = {
     name: string
-    kind: number | "Infinity" | "-Infinity" | "NaN"
+    kind: number
     location: {
       uri: string
-      range: LSPRange
+      range?: LSPRange
     }
   }
 

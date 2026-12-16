@@ -33,7 +33,7 @@ import { registerToolPlugin, toolIdentity } from "./lib/tool"
 const writeNode = makeLocationNode({
   name: "test/write",
   layer: Layer.effectDiscard(registerToolPlugin(WriteTool.Plugin)),
-  deps: [Tool.node, FileWrite.node, Config.node, Flag.node],
+  deps: [Tool.node, FileAccess.node, FileWrite.node, Config.node, Flag.node, Environment.node],
 })
 
 const editNode = makeLocationNode({

@@ -618,20 +618,26 @@ export function make(services: Services): Schema.Server[] {
   let roslyn: Effect.Effect<string | undefined> | undefined
   const getRoslyn = () =>
     Effect.gen(function* () {
-      if (!roslyn) {
-        roslyn = yield* Effect.cached(
-          Effect.gen(function* () {
-            let bin = h.whichCmd("roslyn-language-server")
-            if (bin) return bin
-            bin = yield* roslynPath()
-            if (bin) return bin
-            if (!h.whichCmd("dotnet") || !services.download) return undefined
-            yield* runOk(["dotnet", "tool", "install", "--global", "roslyn-language-server", "--prerelease"])
-            return h.whichCmd("roslyn-language-server") ?? (yield* roslynPath())
+      if (roslyn) return yield* roslyn
+      const lookup = Effect.gen(function* () {
+        let bin = h.whichCmd("roslyn-language-server")
+        if (bin) return bin
+        bin = yield* roslynPath()
+        if (bin) return bin
+        if (!h.whichCmd("dotnet") || !services.download) return undefined
+        yield* runOk(["dotnet", "tool", "install", "--global", "roslyn-language-server", "--prerelease"])
+        return h.whichCmd("roslyn-language-server") ?? (yield* roslynPath())
+      })
+      const cached = yield* Effect.cached(lookup)
+      const shared = cached.pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            roslyn = undefined
           }),
-        )
-      }
-      return yield* roslyn
+        ),
+      )
+      roslyn = shared
+      return yield* shared
     })
 
   const csharp = h.make(
@@ -911,6 +917,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "jdtls",
       extensions: [".java"],
+      strict: true,
     },
     () =>
       Effect.gen(function* () {
@@ -967,21 +974,32 @@ export function make(services: Services): Schema.Server[] {
   )
   attachRoot(jdtls, ({ file, boundary, directory, exists: check, path: paths }) =>
     Effect.gen(function* () {
-      const strict = (markers: string[]) =>
+      const strict = (markers: string[], excludeMarkers?: string[]) =>
         Effect.gen(function* () {
+          if (excludeMarkers?.length) {
+            let current = directory
+            while (true) {
+              for (const marker of excludeMarkers) if (yield* check(paths.join(current, marker))) return undefined
+              if (current === boundary) break
+              const parent = paths.dirname(current)
+              if (parent === current || !parent.startsWith(boundary)) break
+              current = parent
+            }
+          }
           let current = directory
           while (true) {
             for (const marker of markers) if (yield* check(paths.join(current, marker))) return current
             if (current === boundary) return undefined
             const parent = paths.dirname(current)
-            if (parent === current) return undefined
-            if (!parent.startsWith(boundary)) return undefined
+            if (parent === current || !parent.startsWith(boundary)) return undefined
             current = parent
           }
         })
-      const wrapper = yield* strict(["gradlew", "gradlew.bat"])
+      const settingsMarkers = ["settings.gradle", "settings.gradle.kts"]
+      const gradleMarkers = ["gradlew", "gradlew.bat"]
+      const wrapper = yield* strict(gradleMarkers, settingsMarkers)
       if (wrapper) return wrapper
-      const settings = yield* strict(["settings.gradle", "settings.gradle.kts"])
+      const settings = yield* strict(settingsMarkers)
       if (settings) return settings
       const build = yield* strict(["build.gradle", "build.gradle.kts"])
       if (build) return build
@@ -1208,7 +1226,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "terraform",
       extensions: [".tf", ".tfvars"],
-      markers: [".terraform.lock.hcl", "terraform.tfstate", "*.tf"],
+      markers: [".terraform.lock.hcl", "terraform.tfstate"],
     },
     () =>
       Effect.gen(function* () {
@@ -1395,7 +1413,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "julials",
       extensions: [".jl"],
-      ...NearestRoot(["Project.toml", "Manifest.toml", "*.jl"]),
+      ...NearestRoot(["Project.toml", "Manifest.toml"]),
     },
     () =>
       Effect.gen(function* () {

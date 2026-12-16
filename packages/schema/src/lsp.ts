@@ -22,8 +22,8 @@ export const Server = Schema.Struct({
 export interface Server extends Schema.Schema.Type<typeof Server> {}
 
 export const Position = Schema.Struct({
-  line: Schema.Number,
-  character: Schema.Number,
+  line: Schema.Int,
+  character: Schema.Int,
 }).annotate({ identifier: "LSP.Position" })
 export interface Position extends Schema.Schema.Type<typeof Position> {}
 
@@ -91,18 +91,18 @@ export interface DiagnosticsInput extends Schema.Schema.Type<typeof DiagnosticsI
 export const PositionInput = Schema.Struct({
   file: Schema.String,
   /** One-based line number. */
-  line: Schema.Number,
+  line: Schema.Int,
   /** One-based column number. */
-  character: Schema.Number,
+  character: Schema.Int,
 }).annotate({ identifier: "LSP.PositionInput" })
 export interface PositionInput extends Schema.Schema.Type<typeof PositionInput> {}
 
 export const ReferencesInput = Schema.Struct({
   file: Schema.String,
   /** One-based line number. */
-  line: Schema.Number,
+  line: Schema.Int,
   /** One-based column number. */
-  character: Schema.Number,
+  character: Schema.Int,
   includeDeclaration: Schema.Boolean.pipe(optional),
 }).annotate({ identifier: "LSP.ReferencesInput" })
 export interface ReferencesInput extends Schema.Schema.Type<typeof ReferencesInput> {}
@@ -111,9 +111,9 @@ export const RequestInput = Schema.Struct({
   file: Schema.String,
   method: Schema.String,
   /** One-based line number, when the request targets a position. */
-  line: Schema.Number.pipe(optional),
+  line: Schema.Int.pipe(optional),
   /** One-based column number, when the request targets a position. */
-  character: Schema.Number.pipe(optional),
+  character: Schema.Int.pipe(optional),
   params: Schema.Unknown.pipe(optional),
   timeoutMs: Schema.Number.pipe(optional),
 }).annotate({ identifier: "LSP.RequestInput" })

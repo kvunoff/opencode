@@ -111,6 +111,20 @@ function isLocation(value: unknown): value is Schema.Location {
   return typeof location.uri === "string" && isRange(location.range)
 }
 
+function normalizeLocation(value: unknown): Schema.Location | undefined {
+  if (isLocation(value)) return { uri: value.uri, range: value.range }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const link = value as Record<string, unknown>
+  if (typeof link.targetUri !== "string") return undefined
+  const range = isRange(link.targetSelectionRange)
+    ? link.targetSelectionRange
+    : isRange(link.targetRange)
+      ? link.targetRange
+      : undefined
+  if (!range) return undefined
+  return { uri: link.targetUri, range }
+}
+
 function stableKey(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
   if (value && typeof value === "object") {
@@ -192,6 +206,7 @@ const layer = Layer.effect(
       }
     >()
     const spawning = new Map<string, Deferred.Deferred<ClientResult>>()
+    const brokenTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const listeners = new Set<() => void>()
     let lastServers = ""
     const changed = () => {
@@ -203,6 +218,16 @@ const layer = Layer.effect(
         }
       }
     }
+    const clearBrokenTimer = (key: string) => {
+      const timer = brokenTimers.get(key)
+      if (!timer) return
+      clearTimeout(timer)
+      brokenTimers.delete(key)
+    }
+    const deleteBroken = (key: string) => {
+      clearBrokenTimer(key)
+      return broken.delete(key)
+    }
     const reconcile = (servers: readonly Schema.Server[]) => {
       const current = new Map(servers.map((server) => [server.name, JSON.stringify(server)]))
       for (const [key, entry] of clients) {
@@ -213,7 +238,7 @@ const layer = Layer.effect(
       }
       for (const [key, entry] of broken) {
         if (current.get(entry.name) === entry.definition) continue
-        broken.delete(key)
+        deleteBroken(key)
       }
       const next = servers.map((server) => `${server.name}\0${JSON.stringify(server)}`).join("\n")
       if (next === lastServers) return
@@ -242,8 +267,10 @@ const layer = Layer.effect(
         for (const entry of clients.values()) entry.client.dispose()
         clients.clear()
         spawning.clear()
-        for (const client of retired) client.dispose()
+        for (const client of [...retired]) client.dispose()
         retired.clear()
+        for (const timer of brokenTimers.values()) clearTimeout(timer)
+        brokenTimers.clear()
         broken.clear()
       }),
     )
@@ -413,18 +440,32 @@ const layer = Layer.effect(
 
     const markBroken = (target: Match, message: string) => {
       const definition = JSON.stringify(target.server)
+      const key = clientKey(target.server, target.root)
+      const previous = broken.get(key)
+      const already = previous?.definition === definition && previous.root === target.root
       const error = new Schema.Error({
         message,
         server: target.server.name,
         file: target.file,
       })
-      broken.set(clientKey(target.server, target.root), {
+      clearBrokenTimer(key)
+      broken.set(key, {
         until: Date.now() + BROKEN_COOLDOWN_MS,
         error,
         name: target.server.name,
         root: target.root,
         definition,
       })
+      const timer = setTimeout(() => {
+        brokenTimers.delete(key)
+        const current = broken.get(key)
+        if (!current || current.definition !== definition) return
+        broken.delete(key)
+        changed()
+      }, BROKEN_COOLDOWN_MS)
+      ;(timer as { unref?: () => void }).unref?.()
+      brokenTimers.set(key, timer)
+      if (!already) changed()
       return error
     }
 
@@ -481,6 +522,7 @@ const layer = Layer.effect(
             }),
           }
         }
+        const holder: { client?: Client } = {}
         const client = new Client({
           command,
           root: target.root,
@@ -496,10 +538,14 @@ const layer = Layer.effect(
           readFile,
           spawn,
           onStateChange: changed,
+          onDispose: () => {
+            if (holder.client) retired.delete(holder.client)
+          },
           onInitializeError: () => {
             markBroken(target, `Language server ${target.server.name} failed to initialize`)
           },
         })
+        holder.client = client
         clients.set(key, { client, server: target.server })
         return { ok: true as const, target: { client, server: target.server, root: target.root, file: target.file } }
       }).pipe(
@@ -518,7 +564,7 @@ const layer = Layer.effect(
         const recent = broken.get(key)
         if (recent) {
           if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
-          broken.delete(key)
+          deleteBroken(key)
         }
         const existing = clients.get(key)
         if (existing?.client.usable) {
@@ -633,7 +679,13 @@ const layer = Layer.effect(
           const failure = results.failures[0]
           return yield* Effect.fail(failure ?? new Schema.Error({ message: "No language server available" }))
         }
-        return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
+        return results.successes.flatMap((value) => {
+          const items = Array.isArray(value) ? value : value ? [value] : []
+          return items.flatMap((item) => {
+            const location = normalizeLocation(item)
+            return location ? [location] : []
+          })
+        })
       })
 
     const touch = Effect.fn("LSP.touch")(function* (file: string) {
@@ -657,7 +709,7 @@ const layer = Layer.effect(
 
     const implementation = Effect.fn("LSP.implementation")(function* (input: Schema.PositionInput) {
       const results = yield* reference(input, "textDocument/implementation", (value) => value)
-      return uniqueValues(results.filter(isLocation)).slice(0, MAX_IMPLEMENTATION_LOCATIONS)
+      return uniqueValues(results).slice(0, MAX_IMPLEMENTATION_LOCATIONS)
     })
 
     const hover = Effect.fn("LSP.hover")(function* (input: Schema.PositionInput) {

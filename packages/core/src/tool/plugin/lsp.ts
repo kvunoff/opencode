@@ -70,6 +70,7 @@ export const Plugin = {
     const lsp = yield* Lsp.Service
     const permission = yield* Permission.Service
     const location = yield* Location.Service
+    const environment = yield* Environment.Service
 
     yield* ctx.tool
       .transform((editor) =>
@@ -92,6 +93,11 @@ export const Plugin = {
               const character = input.character ?? 1
               const target = yield* access.resolve({ path: input.filePath, kind: "file" })
               const file = target.absolute
+              if (target.environment.id !== environment.id) {
+                return yield* new ToolFailure({
+                  message: `LSP is only available for files in the current environment: ${input.filePath}`,
+                })
+              }
               if (!containsDirectory(location.project.directory, file)) {
                 return yield* new ToolFailure({
                   message: `File is outside the workspace: ${file}`,

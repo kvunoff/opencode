@@ -14018,13 +14018,13 @@ pub struct ExperimentalLspDiagnosticsInput {
     pub file: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LSPPosition {
-    pub line: SessionMessageShellExit,
-    pub character: SessionMessageShellExit,
+    pub line: i64,
+    pub character: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LSPRange {
     pub start: LSPPosition,
     pub end: LSPPosition,
@@ -14057,7 +14057,7 @@ impl LSPDiagnosticCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LSPDiagnostic {
     pub range: LSPRange,
     #[serde(default, skip_serializing_if = "Option::is_none")]

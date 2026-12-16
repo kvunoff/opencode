@@ -2,15 +2,12 @@ export * as ConfigLspPlugin from "./lsp.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Entry } from "@opencode/schema/config"
-import { builtinServerIds } from "@opencode/schema/config/lsp"
 import { Effect } from "effect"
 import { Config } from "../../config.js"
 import type { Lsp as Schema } from "@opencode/schema/lsp"
 import { Lsp } from "../../lsp.js"
 import { inheritRuntime } from "../../lsp/runtime-server.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
-
-const builtinServers = new Set(builtinServerIds)
 
 export const Plugin = define({
   id: "opencode.config.lsp",
@@ -33,17 +30,18 @@ export const Plugin = define({
           editor.remove(name)
           continue
         }
-        // Custom servers need extensions to be matched to files; built-ins carry their own definitions.
-        if (!builtinServers.has(name) && (!entry.extensions || entry.extensions.length === 0)) {
+        const existing = editor.get(name)
+        // Servers without extensions would match every file, so custom or inactive built-ins must declare them.
+        const extensions = entry.extensions ?? existing?.extensions
+        if (!extensions || extensions.length === 0) {
           editor.remove(name)
           continue
         }
-        const existing = editor.get(name)
         const server: Schema.Server = inheritRuntime(
           {
             name,
             command: [...entry.command],
-            extensions: entry.extensions ?? existing?.extensions ?? [],
+            extensions: [...extensions],
             ...(existing?.markers ? { markers: existing.markers } : {}),
             ...(existing?.excludeMarkers ? { excludeMarkers: existing.excludeMarkers } : {}),
             ...(existing?.strict ? { strict: existing.strict } : {}),

@@ -175,7 +175,7 @@ export const Plugin = {
                   Effect.catch(() => Effect.void),
                   Effect.catchDefect(() => Effect.void),
                 )
-              if (lsp && result.content.type === "text") {
+              if (lsp && result.content.type === "text" && result.target.environment.id === environment.id) {
                 yield* Effect.forkIn(scope)(Diagnostic.touch(lsp, result.target.absolute))
               }
               return { output: result.content, path: result.path }

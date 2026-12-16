@@ -386,6 +386,160 @@ describe("built-in LSP servers", () => {
     }),
   )
 
+  it.live("terraform and julia roots use project markers instead of source globs", () =>
+    withTempDir((tmp) => {
+      const terraformMarker = path.join(tmp.path, "terraform-cwd.log")
+      const juliaMarker = path.join(tmp.path, "julia-cwd.log")
+      const terraformFile = path.join(tmp.path, "modules", "vpc", "main.tf")
+      const juliaFile = path.join(tmp.path, "src", "Foo.jl")
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(terraformFile), { recursive: true })
+          await fs.mkdir(path.dirname(juliaFile), { recursive: true })
+          await fs.writeFile(path.join(tmp.path, ".terraform.lock.hcl"), "")
+          await fs.writeFile(path.join(tmp.path, "Project.toml"), 'name = "App"\n')
+          await fs.writeFile(terraformFile, 'resource "null_resource" "x" {}\n')
+          await fs.writeFile(juliaFile, "module Foo end\n")
+        })
+        const service = yield* Lsp.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        yield* service.diagnostics({ file: terraformFile, timeoutMs: 1000 })
+        yield* service.diagnostics({ file: juliaFile, timeoutMs: 1000 })
+        const terraformCwd = (yield* Effect.promise(() => fs.readFile(terraformMarker, "utf8"))).trim()
+        const juliaCwd = (yield* Effect.promise(() => fs.readFile(juliaMarker, "utf8"))).trim()
+        expect(yield* Effect.promise(() => fs.realpath(terraformCwd))).toBe(
+          yield* Effect.promise(() => fs.realpath(tmp.path)),
+        )
+        expect(yield* Effect.promise(() => fs.realpath(juliaCwd))).toBe(
+          yield* Effect.promise(() => fs.realpath(tmp.path)),
+        )
+      }).pipe(
+        Effect.provide(
+          makeLayer(tmp.path, [
+            doc({
+              lsp: {
+                terraform: { command: [process.execPath, fakeLsp, `--cwd-file=${terraformMarker}`] },
+                julials: { command: [process.execPath, fakeLsp, `--cwd-file=${juliaMarker}`] },
+              },
+            }),
+          ]),
+        ),
+      )
+    }),
+  )
+
+  it.live("jdtls prefers nested settings over a parent wrapper and skips standalone files", () =>
+    withTempDir((tmp) => {
+      const marker = path.join(tmp.path, "jdtls-cwd.log")
+      const project = path.join(tmp.path, "gradle")
+      const appFile = path.join(project, "app", "src", "Main.java")
+      const standaloneFile = path.join(tmp.path, "standalone", "Main.java")
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(appFile), { recursive: true })
+          await fs.mkdir(path.dirname(standaloneFile), { recursive: true })
+          await fs.writeFile(path.join(project, "gradlew"), "#!/bin/sh\n")
+          await fs.writeFile(path.join(project, "app", "settings.gradle"), "rootProject.name = 'app'\n")
+          await fs.writeFile(appFile, "class Main {}\n")
+          await fs.writeFile(standaloneFile, "class Main {}\n")
+        })
+        const service = yield* Lsp.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        yield* service.diagnostics({ file: appFile, timeoutMs: 1000 })
+        const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+        expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(
+          yield* Effect.promise(() => fs.realpath(path.join(project, "app"))),
+        )
+        const skipped = yield* service.diagnostics({ file: standaloneFile }).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => undefined,
+          }),
+        )
+        expect(String(skipped)).toContain("No language server handles")
+      }).pipe(
+        Effect.provide(
+          makeLayer(tmp.path, [
+            doc({
+              lsp: {
+                jdtls: { command: [process.execPath, fakeLsp, `--cwd-file=${marker}`] },
+              },
+            }),
+          ]),
+        ),
+      )
+    }),
+  )
+
+  it.live("retries Roslyn installation after a failed attempt", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const home = path.join(tmp.path, "dotnet-home")
+      const marker = path.join(tmp.path, "dotnet-install.log")
+      const attempted = path.join(tmp.path, "dotnet-attempted")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.writeFile(
+          path.join(bin, "dotnet"),
+          `#!/bin/sh\necho install >> "${marker}"\nif [ ! -f "${attempted}" ]; then\n  touch "${attempted}"\n  exit 1\nfi\nmkdir -p "$DOTNET_CLI_HOME/.dotnet/tools"\nprintf '#!/bin/sh\\nexit 0\\n' > "$DOTNET_CLI_HOME/.dotnet/tools/roslyn-language-server"\nchmod 755 "$DOTNET_CLI_HOME/.dotnet/tools/roslyn-language-server"\nexit 0\n`,
+        )
+        await fs.chmod(path.join(bin, "dotnet"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:/usr/bin:/bin`, DOTNET_CLI_HOME: home }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              let server = undefined as Parameters<typeof prepareOf>[0] | undefined
+              yield* service.transform((editor) => {
+                server = editor.get("csharp")
+              })
+              const prepare = server ? prepareOf(server) : undefined
+              expect(prepare).toBeDefined()
+              if (!prepare) return
+              const first = yield* prepare(tmp.path)
+              expect(first).toBeUndefined()
+              const second = yield* prepare(tmp.path)
+              expect(second?.command[0]).toContain("roslyn-language-server")
+              const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+              expect(lines).toHaveLength(2)
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("does not turn an inactive built-in override into a wildcard server", () =>
+    withTempDir((tmp) =>
+      withEnv({ OPENCODE_EXPERIMENTAL_LSP_TY: "true" }, () =>
+        Effect.gen(function* () {
+          const service = yield* Lsp.Service
+          yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+          yield* ConfigLspPlugin.Plugin.effect(host())
+          expect(service.status().map((server) => server.name)).not.toContain("pyright")
+          let wildcard: string[] = []
+          yield* service.transform((editor) => {
+            wildcard = editor
+              .list()
+              .filter((server) => !server.extensions?.length)
+              .map((server) => server.name)
+          })
+          expect(wildcard).toEqual([])
+        }).pipe(
+          Effect.provide(
+            makeLayer(tmp.path, [
+              doc({ lsp: { pyright: { command: [process.execPath, fakeLsp] } } }),
+            ]),
+          ),
+        ),
+      ),
+    ),
+  )
+
   it.live("publishes lsp.updated with the Location context", () =>
     withTempDir((tmp) => {
       const file = path.join(tmp.path, "event.fake")

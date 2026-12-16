@@ -28,7 +28,7 @@ import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "
 const writeToolNode = makeLocationNode({
   name: "test/write-tool-plugin",
   layer: Layer.effectDiscard(registerToolPlugin(WriteTool.Plugin)),
-  deps: [Tool.node, FileWrite.node, Config.node, Flag.node],
+  deps: [Tool.node, FileAccess.node, FileWrite.node, Config.node, Flag.node, Environment.node],
 })
 
 const sessionID = Session.ID.make("ses_write_tool_test")

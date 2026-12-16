@@ -638,6 +638,128 @@ it.live("shares one cold-start preparation across concurrent requests", () =>
   }),
 )
 
+it.live("normalizes LocationLink results and drops malformed locations", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "links.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const targetUri = pathToFileURL(path.join(location.directory, "target.fake")).href
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const link = { targetUri, targetRange: range, targetSelectionRange: range }
+    const mixed = [link, { uri: targetUri, range }, null, { uri: targetUri }, { targetUri }]
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-locations",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          jsonFlag("definitions", mixed),
+          jsonFlag("references", mixed),
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.definition({ file, line: 1, character: 1 })).toEqual([
+      { uri: targetUri, range },
+      { uri: targetUri, range },
+    ])
+    expect(yield* service.references({ file, line: 1, character: 1 })).toEqual([
+      { uri: targetUri, range },
+      { uri: targetUri, range },
+    ])
+  }),
+)
+
+it.live("normalizes LocationLink results for implementation", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "links-impl.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const targetUri = pathToFileURL(path.join(location.directory, "impl-target.fake")).href
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const link = { targetUri, targetRange: range, targetSelectionRange: range }
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-impl-link",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          jsonFlag("implementations", [link, null, { uri: targetUri }]),
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.implementation({ file, line: 1, character: 1 })).toEqual([
+      { uri: targetUri, range },
+    ])
+  }),
+)
+
+it.live("rejects fractional and NaN positions", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "fraction.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-fraction",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs")],
+        extensions: [".fake"],
+      }),
+    )
+    const failures = yield* Effect.all([
+      service.hover({ file, line: 1.5, character: 1 }).pipe(
+        Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => undefined,
+        }),
+      ),
+      service.hover({ file, line: 1, character: Number.NaN }).pipe(
+        Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => undefined,
+        }),
+      ),
+    ])
+    expect(String(failures[0])).toContain("must be integers")
+    expect(String(failures[1])).toContain("must be integers")
+  }),
+)
+
+it.live("notifies listeners when a server becomes broken", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "broken-status.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const server = attach(
+      { name: "fake-unavailable", command: ["fake-unavailable"], extensions: [".fake"] },
+      () => Effect.succeed(undefined),
+    )
+    yield* service.transform((editor) => editor.set(server))
+    let changes = 0
+    const unsubscribe = yield* service.onChange(() => {
+      changes++
+    })
+    const failure = yield* service.diagnostics({ file }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("is not available")
+    expect(changes).toBeGreaterThan(0)
+    expect(service.status().find((item) => item.name === "fake-unavailable")).toMatchObject({
+      running: 0,
+      roots: [{ root: ".", state: "error" }],
+    })
+    unsubscribe()
+  }),
+)
+
 it.live("turns a prepare defect into an unavailable language server error", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

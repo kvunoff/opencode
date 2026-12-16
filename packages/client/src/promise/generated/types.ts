@@ -527,10 +527,7 @@ export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: nu
 
 export type LSPStatusRoot = { root: string; state: "connected" | "error" }
 
-export type LSPPosition = {
-  line: number | "Infinity" | "-Infinity" | "NaN"
-  character: number | "Infinity" | "-Infinity" | "NaN"
-}
+export type LSPPosition = { line: number; character: number }
 
 export type ConfigModelShort = string
 

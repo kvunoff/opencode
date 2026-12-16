@@ -57,6 +57,7 @@ export const Plugin = {
     const formatter = yield* Formatter.Service
     const permission = yield* Permission.Service
     const flags = yield* Flag.Service
+    const environment = yield* Environment.Service
     const lsp = Option.getOrUndefined(yield* Effect.serviceOption(Lsp.Service))
 
     yield* ctx.tool
@@ -295,11 +296,12 @@ export const Plugin = {
               for (const change of prepared) {
                 if (change.type === "delete") continue
                 const target = change.type === "update" && change.moveTarget ? change.moveTarget : change.target
+                if (target.environment.id !== environment.id) continue
                 const issues = yield* Diagnostic.collect(lsp, {
                   file: target.absolute,
                   text: formatted.get(FileAccess.key(target)),
                 })
-                diagnostics[target.absolute] = issues
+                diagnostics[target.resource] = issues
                 const block = Diagnostic.report(target.absolute, issues)
                 if (block) text += `\n\nLSP errors detected in ${target.resource}, please fix:\n${block}`
               }
