@@ -4,7 +4,7 @@ import { Global } from "@opencode/util/global"
 import { Npm } from "@opencode/util/npm"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
-import { Duration, Effect } from "effect"
+import { Duration, Effect, Option } from "effect"
 import path from "node:path"
 import { which } from "../util/which.js"
 import { Location } from "../location.js"
@@ -52,6 +52,12 @@ function helpers(input: Services) {
   const exists = (file: string) => fs.existsSafe(file)
 
   const readText = (file: string) => fs.readFileStringSafe(file).pipe(Effect.catch(() => Effect.succeed(undefined)))
+
+  const parseJson = <A>(bytes: Uint8Array) =>
+    Effect.try({
+      try: () => JSON.parse(Buffer.from(bytes).toString()) as A,
+      catch: () => new Error("invalid JSON response"),
+    }).pipe(Effect.catch(() => Effect.succeed(undefined as A | undefined)))
 
   const run = (command: readonly string[], options: RunOptions = {}) => {
     if (command.length === 0) return Effect.succeed(undefined as RunResult | undefined)
@@ -202,6 +208,7 @@ function helpers(input: Services) {
     whichCmd,
     exists,
     readText,
+    parseJson,
     run,
     runOk,
     runText,
@@ -225,7 +232,7 @@ function helpers(input: Services) {
 
 export function make(services: Services): Schema.Server[] {
   const h = helpers(services)
-  const { fs, run, runOk, exists, readText, modulePath, global, platform } = h
+  const { fs, run, runOk, exists, readText, parseJson, modulePath, global, platform } = h
 
   const NearestRoot = (markers: string[], excludeMarkers?: string[]) => ({
     markers,
@@ -570,9 +577,10 @@ export function make(services: Services): Schema.Server[] {
           if (!h.whichCmd("zig") || !services.download) return undefined
           const releaseBytes = yield* h.fetchBytes("https://api.github.com/repos/zigtools/zls/releases/latest")
           if (!releaseBytes) return undefined
-          const release = JSON.parse(Buffer.from(releaseBytes).toString()) as {
+          const release = yield* parseJson<{
             assets?: { name?: string; browser_download_url?: string }[]
-          }
+          }>(releaseBytes)
+          if (!release) return undefined
           const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : "x86"
           const osName = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux"
           const ext = platform === "win32" ? "zip" : "tar.xz"
@@ -607,15 +615,23 @@ export function make(services: Services): Schema.Server[] {
       return (yield* exists(bin)) ? bin : undefined
     })
 
+  let roslyn: Effect.Effect<string | undefined> | undefined
   const getRoslyn = () =>
     Effect.gen(function* () {
-      let bin = h.whichCmd("roslyn-language-server")
-      if (bin) return bin
-      bin = yield* roslynPath()
-      if (bin) return bin
-      if (!h.whichCmd("dotnet") || !services.download) return undefined
-      yield* runOk(["dotnet", "tool", "install", "--global", "roslyn-language-server", "--prerelease"])
-      return h.whichCmd("roslyn-language-server") ?? (yield* roslynPath())
+      if (!roslyn) {
+        roslyn = yield* Effect.cached(
+          Effect.gen(function* () {
+            let bin = h.whichCmd("roslyn-language-server")
+            if (bin) return bin
+            bin = yield* roslynPath()
+            if (bin) return bin
+            if (!h.whichCmd("dotnet") || !services.download) return undefined
+            yield* runOk(["dotnet", "tool", "install", "--global", "roslyn-language-server", "--prerelease"])
+            return h.whichCmd("roslyn-language-server") ?? (yield* roslynPath())
+          }),
+        )
+      }
+      return yield* roslyn
     })
 
   const csharp = h.make(
@@ -643,7 +659,18 @@ export function make(services: Services): Schema.Server[] {
       ].filter((item): item is string => item !== undefined)
       for (const root of [...new Set(roots)]) {
         const entries = yield* fs.readDirectory(root).pipe(Effect.catch(() => Effect.succeed([] as string[])))
-        for (const name of entries.filter((item) => item.startsWith("ms-dotnettools.csharp-")).sort().reverse()) {
+        const candidates = entries.filter((item) => item.startsWith("ms-dotnettools.csharp-"))
+        const ordered = yield* Effect.forEach(candidates, (name) =>
+          fs.stat(path.join(root, name)).pipe(
+            Effect.map((info) => ({
+              name,
+              mtime: Option.getOrElse(info.mtime, () => new Date(0)).getTime(),
+            })),
+            Effect.catch(() => Effect.succeed({ name, mtime: 0 })),
+          ),
+        )
+        ordered.sort((left, right) => right.mtime - left.mtime)
+        for (const { name } of ordered) {
           const extensionDir = path.join(root, name, ".razorExtension")
           const result = {
             compiler: path.join(extensionDir, "Microsoft.CodeAnalysis.Razor.Compiler.dll"),
@@ -710,7 +737,7 @@ export function make(services: Services): Schema.Server[] {
   const sourcekit = h.make(
     {
       name: "sourcekit-lsp",
-      extensions: [".swift", ".objc", ".objcpp"],
+      extensions: [".swift", ".m", ".mm", ".objc", ".objcpp"],
       ...NearestRoot(["Package.swift", "*.xcodeproj", "*.xcworkspace"]),
     },
     () =>
@@ -753,12 +780,12 @@ export function make(services: Services): Schema.Server[] {
           if (!crateRoot) crateRoot = current
           break
         }
-        if (current === boundary) return undefined
+        if (current === boundary) return boundary
         const parent = paths.dirname(current)
-        if (parent === current || !parent.startsWith(boundary)) return undefined
+        if (parent === current || !parent.startsWith(boundary)) return boundary
         current = parent
       }
-      if (!crateRoot) return undefined
+      if (!crateRoot) return boundary
       current = crateRoot
       while (true) {
         const cargo = paths.join(current, "Cargo.toml")
@@ -797,10 +824,11 @@ export function make(services: Services): Schema.Server[] {
         if (!services.download) return undefined
         const bytes = yield* h.fetchBytes("https://api.github.com/repos/clangd/clangd/releases/latest")
         if (!bytes) return undefined
-        const release = JSON.parse(Buffer.from(bytes).toString()) as {
+        const release = yield* parseJson<{
           tag_name?: string
           assets?: { name?: string; browser_download_url?: string }[]
-        }
+        }>(bytes)
+        if (!release) return undefined
         const tag = release.tag_name
         if (!tag) return undefined
         const tokens: Record<string, string> = { darwin: "mac", linux: "linux", win32: "windows" }
@@ -997,7 +1025,8 @@ export function make(services: Services): Schema.Server[] {
           if (!services.download) return undefined
           const bytes = yield* h.fetchBytes("https://api.github.com/repos/Kotlin/kotlin-lsp/releases/latest")
           if (!bytes) return undefined
-          const release = JSON.parse(Buffer.from(bytes).toString()) as { name?: string }
+          const release = yield* parseJson<{ name?: string }>(bytes)
+          if (!release) return undefined
           const version = release.name?.replace(/^v/, "")
           if (!version) return undefined
           const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x64" : process.arch
@@ -1072,11 +1101,11 @@ export function make(services: Services): Schema.Server[] {
           if (!services.download) return undefined
           const bytes = yield* h.fetchBytes("https://api.github.com/repos/LuaLS/lua-language-server/releases/latest")
           if (!bytes) return undefined
-          const release = JSON.parse(Buffer.from(bytes).toString()) as {
+          const release = yield* parseJson<{
             tag_name?: string
             assets?: { name?: string; browser_download_url?: string }[]
-          }
-          if (!release.tag_name) return undefined
+          }>(bytes)
+          if (!release?.tag_name) return undefined
           const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : "ia32"
           const osName = platform === "darwin" ? "darwin" : platform === "win32" ? "win32" : "linux"
           const ext = platform === "win32" ? "zip" : "tar.gz"
@@ -1188,9 +1217,10 @@ export function make(services: Services): Schema.Server[] {
           if (!services.download) return undefined
           const bytes = yield* h.fetchBytes("https://api.releases.hashicorp.com/v1/releases/terraform-ls/latest")
           if (!bytes) return undefined
-          const release = JSON.parse(Buffer.from(bytes).toString()) as {
+          const release = yield* parseJson<{
             builds?: { arch?: string; os?: string; url?: string }[]
-          }
+          }>(bytes)
+          if (!release) return undefined
           const arch = process.arch === "arm64" ? "arm64" : "amd64"
           const osName = platform === "win32" ? "windows" : platform
           const build = release.builds?.find((item) => item.arch === arch && item.os === osName)
@@ -1223,11 +1253,11 @@ export function make(services: Services): Schema.Server[] {
           if (!services.download) return undefined
           const bytes = yield* h.fetchBytes("https://api.github.com/repos/latex-lsp/texlab/releases/latest")
           if (!bytes) return undefined
-          const release = JSON.parse(Buffer.from(bytes).toString()) as {
+          const release = yield* parseJson<{
             tag_name?: string
             assets?: { name?: string; browser_download_url?: string }[]
-          }
-          if (!release.tag_name) return undefined
+          }>(bytes)
+          if (!release?.tag_name) return undefined
           const arch = process.arch === "arm64" ? "aarch64" : "x86_64"
           const osName = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux"
           const ext = platform === "win32" ? "zip" : "tar.gz"
@@ -1317,9 +1347,10 @@ export function make(services: Services): Schema.Server[] {
           if (!services.download) return undefined
           const bytes = yield* h.fetchBytes("https://api.github.com/repos/Myriad-Dreamin/tinymist/releases/latest")
           if (!bytes) return undefined
-          const release = JSON.parse(Buffer.from(bytes).toString()) as {
+          const release = yield* parseJson<{
             assets?: { name?: string; browser_download_url?: string }[]
-          }
+          }>(bytes)
+          if (!release) return undefined
           const arch = process.arch === "arm64" ? "aarch64" : "x86_64"
           const [osName, ext] =
             platform === "darwin"

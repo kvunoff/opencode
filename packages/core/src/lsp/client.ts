@@ -788,11 +788,20 @@ export class Client {
 
     const reopen = this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE
     if (reopen) {
+      this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
       this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
       this.opened.delete(uri)
       this.pushDiagnostics.delete(uri)
       this.pullDiagnostics.delete(uri)
-      return this.syncDocument(file, desired)
+      this.notify({
+        jsonrpc: "2.0",
+        method: "textDocument/didOpen",
+        params: {
+          textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
+        },
+      })
+      this.opened.set(uri, { version: 1, text: desired })
+      return { uri, version: 1, changed: true }
     }
 
     const version = open.version + 1
@@ -881,23 +890,30 @@ export class Client {
     const results: unknown[] = []
     const documentSupported = this.staticPull || this.documentPullSupported()
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
-    this.pullDiagnostics.delete(uri)
+    let workspaceForUri: unknown[] | undefined
     if (workspaceSupported) {
       try {
         const workspace = await this.pullWorkspaceDiagnostics(deadline)
         handled = true
         for (const [target, diagnostics] of workspace) this.pullDiagnostics.set(target, diagnostics)
-        results.push(...(workspace.get(uri) ?? []))
+        if (workspace.has(uri)) {
+          workspaceForUri = workspace.get(uri)
+          results.push(...workspaceForUri!)
+        }
       } catch (error) {
         failure = failure ?? error
       }
     }
     if (documentSupported) {
       try {
-        const diagnostics = await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
-        const merged = dedupeDiagnostics([...(this.pullDiagnostics.get(uri) ?? []), ...diagnostics])
-        this.pullDiagnostics.set(uri, merged)
-        results.push(...diagnostics)
+        const report = await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
+        if (report.full) {
+          const merged = dedupeDiagnostics([...(workspaceForUri ?? []), ...report.diagnostics])
+          this.pullDiagnostics.set(uri, merged)
+          results.push(...report.diagnostics)
+        } else {
+          results.push(...(this.pullDiagnostics.get(uri) ?? []))
+        }
         handled = true
       } catch (error) {
         failure = failure ?? error
@@ -927,7 +943,27 @@ export class Client {
     const settled = await Promise.allSettled(requests)
     const successes = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === "fulfilled")
     if (successes.length > 0) {
-      return dedupeDiagnostics(successes.flatMap((item) => normalizeDiagnostics(record(item.value)?.items)))
+      const results: unknown[] = []
+      const related = new Map<string, unknown[]>()
+      let full = false
+      for (const success of successes) {
+        const report = record(success.value)
+        if (!report) continue
+        if (report.kind === "unchanged") continue
+        if (Array.isArray(report.items)) {
+          full = true
+          results.push(...normalizeDiagnostics(report.items))
+        }
+        const documents = record(report.relatedDocuments)
+        if (!documents) continue
+        for (const [target, raw] of Object.entries(documents)) {
+          const relatedReport = record(raw)
+          if (!relatedReport || relatedReport.kind === "unchanged" || !Array.isArray(relatedReport.items)) continue
+          related.set(target, normalizeDiagnostics(relatedReport.items))
+        }
+      }
+      for (const [target, diagnostics] of related) this.pullDiagnostics.set(target, diagnostics)
+      return { full, diagnostics: dedupeDiagnostics(results) }
     }
     const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")
     throw failure?.reason ?? new Error("Language server did not return diagnostics")
@@ -962,7 +998,7 @@ export class Client {
       for (const raw of report.items) {
         const item = record(raw)
         const uri = item?.uri
-        if (typeof uri !== "string") continue
+        if (typeof uri !== "string" || item?.kind === "unchanged") continue
         const existing = results.get(uri) ?? []
         existing.push(...normalizeDiagnostics(item?.items))
         results.set(uri, existing)
@@ -979,6 +1015,7 @@ export class Client {
         textDocument: { uri },
       },
       deadline,
+      true,
     )
   }
 
@@ -993,7 +1030,7 @@ export class Client {
     )
   }
 
-  private async requestReport(method: string, params: unknown, deadline: number) {
+  private async requestReport(method: string, params: unknown, deadline: number, allowUnchanged = false) {
     for (;;) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error(`No diagnostics from language server within timeout`)
@@ -1001,7 +1038,9 @@ export class Client {
       try {
         const result = await this.send(method, params, requestTimeout)
         const report = record(result)
-        if (!report || !Array.isArray(report.items)) {
+        if (!report) throw new Error("Language server returned an invalid diagnostic report")
+        if (allowUnchanged && report.kind === "unchanged") return result
+        if (!Array.isArray(report.items)) {
           throw new Error("Language server returned an invalid diagnostic report")
         }
         return result

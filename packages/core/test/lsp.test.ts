@@ -7,6 +7,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
+import { attach } from "@opencode/core/lsp/runtime-server"
 import { ConfigLspPlugin } from "@opencode/core/config/plugin/lsp"
 import { Document, Info } from "@opencode/schema/config"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -489,11 +490,210 @@ it.live("caches failed initialization briefly instead of respawning on every cal
     )
     const first = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.exit)
     expect(first._tag).toBe("Failure")
+    yield* service.reload()
+    yield* service.transform(() => {})
     const second = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.exit)
     expect(second._tag).toBe("Failure")
     expect(String(second)).toContain("failed to initialize")
     const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
     expect(lines).toHaveLength(1)
+  }),
+)
+
+it.live("keeps live clients across unrelated state rebuilds", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "keep.fake")
+    const marker = path.join(location.directory, "keep-spawns.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({ name: "first", command: ["first-lsp"], extensions: [".other"] }),
+    )
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-keep",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--cwd-file=${marker}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(service.status().find((server) => server.name === "fake-keep")).toMatchObject({ running: 1 })
+    const before = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+    expect(before).toHaveLength(1)
+    yield* service.transform(() => {})
+    yield* service.reload()
+    expect(service.status().find((server) => server.name === "fake-keep")).toMatchObject({ running: 1 })
+    yield* service.diagnostics({ file, timeoutMs: 1000 })
+    const after = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+    expect(after).toHaveLength(1)
+  }),
+)
+
+it.live("shares one cold-start preparation across concurrent requests", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "slow.fake")
+    const marker = path.join(location.directory, "slow-spawns.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const server = attach(
+      { name: "fake-slow", command: ["fake-slow"], extensions: [".fake"] },
+      () =>
+        Effect.sleep("50 millis").pipe(
+          Effect.as({
+            command: [
+              process.execPath,
+              path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+              `--cwd-file=${marker}`,
+            ],
+          }),
+        ),
+    )
+    yield* service.transform((editor) => editor.set(server))
+    const [first, second] = yield* Effect.all(
+      [service.diagnostics({ file, timeoutMs: 2000 }), service.diagnostics({ file, timeoutMs: 2000 })],
+      { concurrency: "unbounded" },
+    )
+    expect(first).toMatchObject([{ message: "fake diagnostic" }])
+    expect(second).toMatchObject([{ message: "fake diagnostic" }])
+    const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+    expect(lines).toHaveLength(1)
+    expect(service.status().find((item) => item.name === "fake-slow")).toMatchObject({ running: 1 })
+  }),
+)
+
+it.live("turns a prepare defect into an unavailable language server error", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "prepare-defect.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const server = attach(
+      { name: "fake-prepare-defect", command: ["fake-prepare-defect"], extensions: [".fake"] },
+      () => Effect.die(new Error("prepare exploded")),
+    )
+    yield* service.transform((editor) => editor.set(server))
+    const failure = yield* service.diagnostics({ file }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(failure).toBeDefined()
+    expect(String(failure)).toContain("is not available")
+  }),
+)
+
+it.live("treats no-symbol call hierarchy errors as empty results", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "hierarchy.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-hierarchy-empty",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--error=textDocument/prepareCallHierarchy",
+          "--error-message=no symbol here",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.prepareCallHierarchy({ file, line: 1, character: 1 })).toEqual([])
+    expect(yield* service.incomingCalls({ file, line: 1, character: 1 })).toEqual([])
+    expect(yield* service.outgoingCalls({ file, line: 1, character: 1 })).toEqual([])
+  }),
+)
+
+it.live("rejects raw requests with only one position coordinate", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "request.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-request",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs")],
+        extensions: [".fake"],
+      }),
+    )
+    const failure = yield* service
+      .request({ file, method: "textDocument/hover", line: 1 })
+      .pipe(
+        Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => undefined,
+        }),
+      )
+    expect(failure).toMatchObject({ message: "line and character must be provided together" })
+  }),
+)
+
+it.live("caches related pull diagnostics and preserves them across unchanged reports", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "main.fake")
+    const related = path.join(location.directory, "related.fake")
+    yield* Effect.promise(() => Promise.all([fs.writeFile(file, "x"), fs.writeFile(related, "y")]))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-pull-related",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--severity=1",
+          "--message=related diagnostic",
+          `--related-file=${related}`,
+          "--pull-unchanged",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const first = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(first).toMatchObject([{ message: "related diagnostic", severity: 1 }])
+    expect(service.diagnosticsAll()[related]).toMatchObject([{ message: "related diagnostic", severity: 1 }])
+    const second = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(second).toMatchObject([{ message: "related diagnostic", severity: 1 }])
+    expect(service.diagnosticsAll()[related]).toMatchObject([{ message: "related diagnostic", severity: 1 }])
+  }),
+)
+
+it.live("records a changed watched-file event when reopening an edited document", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "reopen.fake")
+    const watchLog = path.join(location.directory, "watch.log")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-reopen",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--sync-none",
+          `--watch-log=${watchLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })
+    yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })
+    const changes = (yield* Effect.promise(() => fs.readFile(watchLog, "utf8"))).trim().split("\n")
+    expect(changes).toHaveLength(2)
+    expect(changes[0]).toStartWith("1:")
+    expect(changes[1]).toStartWith("2:")
   }),
 )
 
@@ -536,6 +736,25 @@ it.live("skips custom config servers without extensions", () =>
       Effect.provide(Config.testLayer([new Document({ type: "document", info })])),
     )
     expect(service.status()).toEqual([])
+  }),
+)
+
+it.live("matches extensionless server names such as Dockerfile", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "Dockerfile")
+    yield* Effect.promise(() => fs.writeFile(file, "FROM scratch\n"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-dockerfile",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs")],
+        extensions: ["Dockerfile"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "fake diagnostic" },
+    ])
   }),
 )
 

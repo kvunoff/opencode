@@ -42,3 +42,17 @@ export function attachRoot<T extends Lsp.Server>(server: T, root: RootResolver):
 export function rootOf(server: Lsp.Server): RootResolver | undefined {
   return roots.get(server)
 }
+
+/** Preserve built-in resolvers when configuration creates a replacement server definition. */
+export function inheritRuntime<T extends Lsp.Server>(
+  target: T,
+  source: Lsp.Server,
+  options: { readonly prepare?: boolean } = {},
+): T {
+  const root = roots.get(source)
+  if (root) roots.set(target, root)
+  if (options.prepare === false) return target
+  const prepare = prepares.get(source)
+  if (prepare) prepares.set(target, prepare)
+  return target
+}

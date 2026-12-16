@@ -1,25 +1,30 @@
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Effect, Layer, Schema } from "effect"
+import { Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AppProcess } from "@opencode/util/process"
+import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigLspBuiltinsPlugin } from "@opencode/core/config/plugin/lsp-builtins"
 import { ConfigLspPlugin } from "@opencode/core/config/plugin/lsp"
+import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
+import { prepareOf } from "@opencode/core/lsp/runtime-server"
 import { Npm } from "@opencode/util/npm"
 import { AbsolutePath } from "@opencode/core/schema"
+import { LspEvent } from "@opencode/schema/lsp-event"
 import { Document, Info } from "@opencode/schema/config"
 import { location } from "./fixture/location"
 import { withEnv } from "./fixture/env"
 import { withTempDir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
+import { TestDatabase } from "./lib/database"
 import { host } from "./plugin/host"
 import { transformEnvironmentFiles } from "./fixture/environment"
 
@@ -50,6 +55,33 @@ function makeLayer(directory: string, entries: Document[]) {
   )
 }
 
+function makeBusLayer(directory: string, entries: Document[]) {
+  const activeLocation = Layer.succeed(
+    Location.Service,
+    Location.Service.of(location({ directory: AbsolutePath.make(directory) })),
+  )
+  return AppNodeBuilder.build(
+    LayerNode.group([
+      Location.node,
+      Environment.node,
+      FSUtil.node,
+      Global.node,
+      AppProcess.node,
+      Npm.node,
+      Config.node,
+      Lsp.node,
+      Database.node,
+      Bus.node,
+    ]),
+    [
+      Location.node.replace(activeLocation),
+      Environment.node.replace(transformEnvironmentFiles()),
+      Config.node.replace(Config.testLayer(entries)),
+      TestDatabase.replacement,
+    ],
+  )
+}
+
 const doc = (value: unknown) => new Document({ type: "document", info: decode(value) })
 
 const it = testEffect(Layer.empty)
@@ -69,6 +101,12 @@ describe("built-in LSP servers", () => {
         expect(names).toContain("deno")
         expect(names).toHaveLength(37)
         expect(names).not.toContain("ty")
+        let sourcekit: readonly string[] | undefined
+        yield* service.transform((editor) => {
+          sourcekit = editor.get("sourcekit-lsp")?.extensions
+        })
+        expect(sourcekit).toContain(".m")
+        expect(sourcekit).toContain(".mm")
       }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })])))
     }),
   )
@@ -197,6 +235,183 @@ describe("built-in LSP servers", () => {
         const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
         expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(yield* Effect.promise(() => fs.realpath(tmp.path)))
       }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })])))
+    }),
+  )
+
+  it.live("config override keeps the built-in root resolver", () =>
+    withTempDir((tmp) => {
+      const marker = path.join(tmp.path, "override-cwd.log")
+      const sub = path.join(tmp.path, "module")
+      const file = path.join(sub, "main.kt")
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(sub)
+          await fs.writeFile(path.join(tmp.path, "settings.gradle"), "rootProject.name = 'app'\n")
+          await fs.writeFile(path.join(sub, "build.gradle"), "plugins {}\n")
+          await fs.writeFile(file, "fun main() {}\n")
+        })
+        const service = yield* Lsp.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        yield* service.diagnostics({ file, timeoutMs: 1000 })
+        const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+        expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(yield* Effect.promise(() => fs.realpath(tmp.path)))
+      }).pipe(
+        Effect.provide(
+          makeLayer(tmp.path, [
+            doc({
+              lsp: {
+                "kotlin-ls": { command: [process.execPath, fakeLsp, `--cwd-file=${marker}`] },
+              },
+            }),
+          ]),
+        ),
+      )
+    }),
+  )
+
+  it.live("rust falls back to the project root when no Cargo marker exists", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const marker = path.join(tmp.path, "rust-cwd.log")
+      const file = path.join(tmp.path, "standalone.rs")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.writeFile(file, "fn main() {}\n")
+        await fs.writeFile(
+          path.join(bin, "rust-analyzer"),
+          `#!/bin/sh\necho "$PWD" >> "${marker}"\nexec "${process.execPath}" "${fakeLsp}" "$@"\n`,
+        )
+        await fs.chmod(path.join(bin, "rust-analyzer"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:/usr/bin:/bin` }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+              expect(diagnostics).toMatchObject([{ message: "fake diagnostic" }])
+              const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+              expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(
+                yield* Effect.promise(() => fs.realpath(tmp.path)),
+              )
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("razor selects the newest Roslyn extension by modification time", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const extensions = path.join(tmp.path, "extensions")
+      const marker = path.join(tmp.path, "roslyn-args.log")
+      const file = path.join(tmp.path, "Component.razor")
+      const extension = async (name: string) => {
+        const dir = path.join(extensions, name, ".razorExtension")
+        await fs.mkdir(path.join(dir, "Targets"), { recursive: true })
+        await fs.writeFile(path.join(dir, "Microsoft.CodeAnalysis.Razor.Compiler.dll"), "x")
+        await fs.writeFile(path.join(dir, "Targets", "Microsoft.NET.Sdk.Razor.DesignTime.targets"), "x")
+        await fs.writeFile(path.join(dir, "Microsoft.VisualStudioCode.RazorExtension.dll"), "x")
+        return path.join(extensions, name)
+      }
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.writeFile(file, "<div></div>\n")
+        const old = await extension("ms-dotnettools.csharp-2.9.0")
+        const newer = await extension("ms-dotnettools.csharp-2.10.0")
+        await fs.utimes(old, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+        await fs.utimes(newer, new Date(1_800_000_000_000), new Date(1_800_000_000_000))
+        await fs.writeFile(
+          path.join(bin, "roslyn-language-server"),
+          `#!/bin/sh\nprintf '%s\\n' "$@" > "${marker}"\nexec "${process.execPath}" "${fakeLsp}" "$@"\n`,
+        )
+        await fs.chmod(path.join(bin, "roslyn-language-server"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:/usr/bin:/bin`, VSCODE_EXTENSIONS: extensions }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              yield* service.diagnostics({ file, timeoutMs: 1000 })
+              const args = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+              expect(args).toContain("ms-dotnettools.csharp-2.10.0")
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("deduplicates concurrent Roslyn tool installs", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const home = path.join(tmp.path, "dotnet-home")
+      const marker = path.join(tmp.path, "dotnet-install.log")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.writeFile(
+          path.join(bin, "dotnet"),
+          `#!/bin/sh\necho install >> "${marker}"\nsleep 0.15\nmkdir -p "$DOTNET_CLI_HOME/.dotnet/tools"\nprintf '#!/bin/sh\\nexit 0\\n' > "$DOTNET_CLI_HOME/.dotnet/tools/roslyn-language-server"\nchmod 755 "$DOTNET_CLI_HOME/.dotnet/tools/roslyn-language-server"\nexit 0\n`,
+        )
+        await fs.chmod(path.join(bin, "dotnet"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:/usr/bin:/bin`, DOTNET_CLI_HOME: home }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              let server = undefined as Parameters<typeof prepareOf>[0] | undefined
+              yield* service.transform((editor) => {
+                server = editor.get("csharp")
+              })
+              const prepare = server ? prepareOf(server) : undefined
+              expect(prepare).toBeDefined()
+              if (!prepare) return
+              const [first, second] = yield* Effect.all([prepare(tmp.path), prepare(tmp.path)], {
+                concurrency: "unbounded",
+              })
+              expect(first?.command[0]).toContain("roslyn-language-server")
+              expect(second).toEqual(first)
+              const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+              expect(lines).toHaveLength(1)
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("publishes lsp.updated with the Location context", () =>
+    withTempDir((tmp) => {
+      const file = path.join(tmp.path, "event.fake")
+      return Effect.gen(function* () {
+        yield* Effect.promise(() => fs.writeFile(file, "x"))
+        const service = yield* Lsp.Service
+        const bus = yield* Bus.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        const received = yield* bus.subscribe(LspEvent.Updated).pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        )
+        yield* Effect.yieldNow
+        yield* service.diagnostics({ file, timeoutMs: 2000 })
+        const events = yield* Fiber.join(received).pipe(Effect.timeout("2 seconds"))
+        const event = Array.from(events)[0]
+        expect(String(event?.location?.directory)).toBe(tmp.path)
+      }).pipe(
+        Effect.provide(
+          makeBusLayer(tmp.path, [
+            doc({ lsp: { fake: { command: [process.execPath, fakeLsp], extensions: [".fake"] } } }),
+          ]),
+        ),
+      )
     }),
   )
 

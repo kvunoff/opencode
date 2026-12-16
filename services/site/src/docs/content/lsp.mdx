@@ -76,7 +76,7 @@ OpenCode includes built-in definitions for popular languages:
 | `elixir-ls`            | `.ex`, `.exs`                                                        |
 | `zls`                  | `.zig`, `.zon`                                                       |
 | `csharp`, `razor`, `fsharp` | C#, Razor, F# projects with the .NET SDK                      |
-| `sourcekit-lsp`        | `.swift`, `.objc`, `.objcpp`                                         |
+| `sourcekit-lsp`        | `.swift`, `.m`, `.mm`, `.objc`, `.objcpp`                            |
 | `rust`                 | `.rs`                                                                |
 | `clangd`               | `.c`, `.cpp`, `.h`, `.hpp` and other C/C++ extensions                |
 | `jdtls`                | `.java` with Java 21+                                                |
@@ -125,7 +125,8 @@ The `lsp` tool supports these operations:
 Position operations require one-based `line` and `character`; `documentSymbol` and
 `workspaceSymbol` need only `filePath`. `workspaceSymbol` starts the matching
 language server for `filePath` and searches all active language servers, keeping
-workspace files and capping results at 100 symbols. The tool
+workspace files and capping results at 100 symbols. Locations follow LSP 3.17:
+`range` may be omitted when a server returns only a URI. The tool
 works with files inside the workspace. The tool uses the `lsp` permission action.
 To require approval before navigation:
 

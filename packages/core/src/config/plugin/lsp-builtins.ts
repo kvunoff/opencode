@@ -30,8 +30,10 @@ export const Plugin = define({
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, lsp.reload())
     const bus = yield* Effect.serviceOption(Bus.Service)
     if (bus._tag === "Some") {
+      const context = yield* Effect.context()
+      const runFork = Effect.runForkWith(context)
       const unsubscribe = yield* lsp.onChange(() => {
-        Effect.runFork(bus.value.publish(LspEvent.Updated, {}).pipe(Effect.ignore))
+        runFork(bus.value.publish(LspEvent.Updated, {}).pipe(Effect.ignore))
       })
       yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
     }

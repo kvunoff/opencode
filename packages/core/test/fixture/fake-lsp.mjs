@@ -22,13 +22,19 @@ const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
 const message = value("message") ?? "fake diagnostic"
 const hang = flag("hang")
 const errorMethod = value("error")
+const errorMessage = value("error-message")
 const empty = flag("empty")
 const crashMarker = value("crash-marker")
 const initFailure = value("init-failure")
 const cwdFile = value("cwd-file")
+const watchLog = value("watch-log")
+const relatedFile = value("related-file")
+const pullUnchanged = flag("pull-unchanged")
+const syncNone = flag("sync-none")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
 let registered = false
+let documentPulls = 0
 
 const send = (payload) => {
   const body = Buffer.from(JSON.stringify(payload))
@@ -76,7 +82,11 @@ function respond(id, result) {
 }
 
 function error(id, method) {
-  send({ jsonrpc: "2.0", id, error: { code: -32601, message: `fake ${method} error` } })
+  send({
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: errorMessage ?? `fake ${method} error` },
+  })
 }
 
 function handle(message) {
@@ -90,7 +100,7 @@ function handle(message) {
     }
     respond(message.id, {
       capabilities: {
-        textDocumentSync: 1,
+        textDocumentSync: syncNone ? 0 : 1,
         ...(pullMode === "static"
           ? { diagnosticProvider: workspaceMode ? { workspaceDiagnostics: true } : {} }
           : {}),
@@ -194,12 +204,36 @@ function handle(message) {
     docs.delete(params.textDocument?.uri)
     return
   }
+  if (method === "workspace/didChangeWatchedFiles") {
+    if (watchLog) {
+      for (const change of params.changes ?? []) {
+        fs.appendFileSync(watchLog, `${change.type}:${change.uri}\n`)
+      }
+    }
+    return
+  }
   if (method === "textDocument/diagnostic") {
     const uri = params.textDocument?.uri
     if (hang) return
     if (errorMethod === method) return error(message.id, method)
     if (workspaceMode === "only") return respond(message.id, { kind: "full", items: [] })
-    return respond(message.id, { kind: "full", items: diagnosticsFor(uri) })
+    documentPulls++
+    if (pullUnchanged && documentPulls > 1) {
+      return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
+    }
+    const relatedDocuments = relatedFile
+      ? {
+          [pathToFileURL(path.resolve(relatedFile)).href]: {
+            kind: "full",
+            items: diagnosticsFor(pathToFileURL(path.resolve(relatedFile)).href),
+          },
+        }
+      : undefined
+    return respond(message.id, {
+      kind: "full",
+      items: diagnosticsFor(uri),
+      ...(relatedDocuments ? { relatedDocuments } : {}),
+    })
   }
   if (method === "workspace/diagnostic") {
     if (hang) return

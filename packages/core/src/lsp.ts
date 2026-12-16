@@ -3,7 +3,7 @@ export * as Lsp from "./lsp.js"
 import { Lsp as Schema } from "@opencode/schema/lsp"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { containsDirectory } from "@opencode/util/path"
-import { Cause, Context, Duration, Effect, Layer, Queue, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Duration, Effect, Exit, Layer, Queue, Scope, Stream } from "effect"
 import { ChildProcess } from "effect/process"
 import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
@@ -77,6 +77,13 @@ type Match = {
   readonly file: string
 }
 
+type ClientResult =
+  | { readonly ok: true; readonly target: Target }
+  | { readonly ok: false; readonly error: Schema.Error }
+  | undefined
+
+const clientKey = (server: Schema.Server, root: string) => `${server.name}\0${root}\0${JSON.stringify(server)}`
+
 const MAX_WORKSPACE_SYMBOLS = 100
 const MAX_IMPLEMENTATION_LOCATIONS = 100
 
@@ -128,6 +135,47 @@ const layer = Layer.effect(
     const scope = yield* Effect.scope
     const runPromise = Effect.runPromiseWith(yield* Effect.context())
     const paths = environment.path
+    const clients = new Map<string, { client: Client; server: Schema.Server }>()
+    const retired = new Set<Client>()
+    const broken = new Map<
+      string,
+      {
+        readonly until: number
+        readonly error: Schema.Error
+        readonly name: string
+        readonly root: string
+        readonly definition: string
+      }
+    >()
+    const spawning = new Map<string, Deferred.Deferred<ClientResult>>()
+    const listeners = new Set<() => void>()
+    let lastServers = ""
+    const changed = () => {
+      for (const listener of listeners) {
+        try {
+          listener()
+        } catch {
+          // A status consumer must never break LSP lifecycle.
+        }
+      }
+    }
+    const reconcile = (servers: readonly Schema.Server[]) => {
+      const current = new Map(servers.map((server) => [server.name, JSON.stringify(server)]))
+      for (const [key, entry] of clients) {
+        if (current.get(entry.server.name) === JSON.stringify(entry.server)) continue
+        clients.delete(key)
+        retired.add(entry.client)
+        entry.client.retire()
+      }
+      for (const [key, entry] of broken) {
+        if (current.get(entry.name) === entry.definition) continue
+        broken.delete(key)
+      }
+      const next = servers.map((server) => `${server.name}\0${JSON.stringify(server)}`).join("\n")
+      if (next === lastServers) return
+      lastServers = next
+      changed()
+    }
     const state = State.create<Data, Editor>({
       name: "lsp",
       initial: () => ({ servers: [] }),
@@ -143,46 +191,18 @@ const layer = Layer.effect(
           editor.servers = editor.servers.filter((server) => server.name !== name)
         },
       }),
+      notify: (value) => Effect.sync(() => reconcile(value.servers)),
     })
-    const clients = new Map<string, { client: Client; server: Schema.Server }>()
-    const retired = new Set<Client>()
-    const broken = new Map<
-      string,
-      { readonly until: number; readonly error: Schema.Error; readonly name: string; readonly root: string }
-    >()
-    const listeners = new Set<() => void>()
-    let lastServers = ""
-    const changed = () => {
-      for (const listener of listeners) {
-        try {
-          listener()
-        } catch {
-          // A status consumer must never break LSP lifecycle.
-        }
-      }
-    }
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const entry of clients.values()) entry.client.dispose()
         clients.clear()
+        spawning.clear()
         for (const client of retired) client.dispose()
         retired.clear()
         broken.clear()
       }),
     )
-
-    const reconcile = (servers: readonly Schema.Server[]) => {
-      const current = new Map(servers.map((server) => [server.name, JSON.stringify(server)]))
-      let removed = false
-      for (const [key, entry] of clients) {
-        if (current.get(entry.server.name) === JSON.stringify(entry.server)) continue
-        clients.delete(key)
-        retired.add(entry.client)
-        entry.client.retire()
-        removed = true
-      }
-      if (removed) changed()
-    }
 
     const readFile = (file: string) =>
       runPromise(
@@ -297,11 +317,13 @@ const layer = Layer.effect(
       })
 
     const matches = (server: Schema.Server, file: string) => {
-      const extension = paths.extname(file).toLowerCase()
+      const candidates = [paths.extname(file).toLowerCase(), paths.basename(file).toLowerCase()]
+      const matches = (items: readonly string[]) =>
+        items.some((item) => candidates.includes(item.toLowerCase()))
       const extensions = server.extensions
       if (!extensions || extensions.length === 0) return true
-      if (extensions.some((item) => item.toLowerCase() === extension)) return true
-      return Object.keys(server.languageIds ?? {}).some((item) => item.toLowerCase() === extension)
+      if (matches(extensions)) return true
+      return matches(Object.keys(server.languageIds ?? {}))
     }
 
     const resolve = (file: string, options?: { readonly text?: string }) =>
@@ -345,14 +367,26 @@ const layer = Layer.effect(
         return matchesList
       })
 
-    const clientFor = (target: Match) =>
+    const markBroken = (target: Match, message: string) => {
+      const definition = JSON.stringify(target.server)
+      const error = new Schema.Error({
+        message,
+        server: target.server.name,
+        file: target.file,
+      })
+      broken.set(clientKey(target.server, target.root), {
+        until: Date.now() + BROKEN_COOLDOWN_MS,
+        error,
+        name: target.server.name,
+        root: target.root,
+        definition,
+      })
+      return error
+    }
+
+    const createClient = (target: Match) =>
       Effect.gen(function* () {
-        const key = `${target.server.name}\0${target.root}\0${JSON.stringify(target.server)}`
-        const recent = broken.get(key)
-        if (recent) {
-          if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
-          broken.delete(key)
-        }
+        const key = clientKey(target.server, target.root)
         const existing = clients.get(key)
         if (existing?.client.usable) {
           return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
@@ -366,36 +400,42 @@ const layer = Layer.effect(
         let env = target.server.env
         let initialization = target.server.initialization
         if (prepare) {
-          const prepared = yield* prepare(target.root).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          const prepared = yield* prepare(target.root).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+              return Effect.succeed(undefined)
+            }),
+          )
           if (!prepared) {
-            broken.set(key, {
-              until: Date.now() + BROKEN_COOLDOWN_MS,
-              error: new Schema.Error({
-                message: `Language server ${target.server.name} is not available`,
-                server: target.server.name,
-                file: target.file,
-              }),
-              name: target.server.name,
-              root: target.root,
-            })
-            return undefined
+            return {
+              ok: false as const,
+              error: markBroken(target, `Language server ${target.server.name} is not available`),
+            }
           }
           command = prepared.command
           env = { ...target.server.env, ...prepared.env }
           initialization = { ...target.server.initialization, ...prepared.initialization }
         }
         if (command.length === 0) {
-          broken.set(key, {
-            until: Date.now() + BROKEN_COOLDOWN_MS,
+          return {
+            ok: false as const,
+            error: markBroken(target, `Language server ${target.server.name} is not available`),
+          }
+        }
+        const definition = JSON.stringify(target.server)
+        if (
+          !state
+            .get()
+            .servers.some((server) => server.name === target.server.name && JSON.stringify(server) === definition)
+        ) {
+          return {
+            ok: false as const,
             error: new Schema.Error({
               message: `Language server ${target.server.name} is not available`,
               server: target.server.name,
               file: target.file,
             }),
-            name: target.server.name,
-            root: target.root,
-          })
-          return undefined
+          }
         }
         const client = new Client({
           command,
@@ -413,25 +453,63 @@ const layer = Layer.effect(
           spawn,
           onStateChange: changed,
           onInitializeError: () => {
-            broken.set(key, {
-              until: Date.now() + BROKEN_COOLDOWN_MS,
-              error: new Schema.Error({
-                message: `Language server ${target.server.name} failed to initialize`,
-                server: target.server.name,
-                file: target.file,
-              }),
-              name: target.server.name,
-              root: target.root,
-            })
+            markBroken(target, `Language server ${target.server.name} failed to initialize`)
           },
         })
         clients.set(key, { client, server: target.server })
         return { ok: true as const, target: { client, server: target.server, root: target.root, file: target.file } }
       }).pipe(
-        Effect.catch((error) =>
-          Effect.succeed({ ok: false as const, error: fail(error, target.server.name, target.file) }),
-        ),
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+          return Effect.succeed({
+            ok: false as const,
+            error: fail(Cause.squash(cause), target.server.name, target.file),
+          })
+        }),
       )
+
+    const clientFor = (target: Match) =>
+      Effect.gen(function* () {
+        const key = clientKey(target.server, target.root)
+        const recent = broken.get(key)
+        if (recent) {
+          if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
+          broken.delete(key)
+        }
+        const existing = clients.get(key)
+        if (existing?.client.usable) {
+          return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
+        }
+        if (existing) {
+          clients.delete(key)
+          existing.client.dispose()
+        }
+        const pending = spawning.get(key)
+        if (pending) {
+          const result = yield* Deferred.await(pending)
+          if (!result?.ok) return result
+          return { ok: true as const, target: { ...result.target, file: target.file, root: target.root } }
+        }
+        const deferred = Deferred.makeUnsafe<ClientResult>()
+        spawning.set(key, deferred)
+        return yield* createClient(target).pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (spawning.get(key) === deferred) spawning.delete(key)
+              if (Exit.isSuccess(exit)) {
+                Deferred.doneUnsafe(deferred, exit)
+                return
+              }
+              if (Cause.hasInterruptsOnly(exit.cause)) {
+                // A cancelled caller must not cancel peers sharing the same cold start.
+                Deferred.doneUnsafe(deferred, Exit.succeed(undefined))
+                return
+              }
+              Deferred.doneUnsafe(deferred, exit)
+            }),
+          ),
+        )
+      })
 
     const targets = (file: string, options?: { readonly text?: string }) =>
       Effect.gen(function* () {
@@ -552,6 +630,14 @@ const layer = Layer.effect(
     })
 
     const request = Effect.fn("LSP.request")(function* (input: Schema.RequestInput) {
+      if ((input.line === undefined) !== (input.character === undefined)) {
+        return yield* Effect.fail(
+          new Schema.Error({
+            message: "line and character must be provided together",
+            file: input.file,
+          }),
+        )
+      }
       const list = yield* targets(input.file)
       const target = list[0]!
       if (input.line !== undefined && input.character !== undefined) {
@@ -630,6 +716,16 @@ const layer = Layer.effect(
         .map((entry) => entry.item)
     })
 
+    const emptyCallHierarchy = (error: unknown) => {
+      if (!(error instanceof Error)) return false
+      const message = error.message.trim()
+      return (
+        /^(?:no symbol here|identifier not found|no identifier found|no enclosing syntax)$/i.test(message) ||
+        /^no object found\b/i.test(message) ||
+        / is not a function$/i.test(message)
+      )
+    }
+
     const callHierarchy = (
       input: Schema.PositionInput,
       operation: "prepare" | "incoming" | "outgoing",
@@ -638,11 +734,19 @@ const layer = Layer.effect(
         const list = yield* targets(input.file)
         const results = yield* runAll(list, async (client, target) => {
           const position = await client.position(target.file, input.line, input.character)
-          const items = await client.request("textDocument/prepareCallHierarchy", position)
+          const request = async (method: string, params: unknown) => {
+            try {
+              return await client.request(method, params)
+            } catch (error) {
+              if (emptyCallHierarchy(error)) return []
+              throw error
+            }
+          }
+          const items = await request("textDocument/prepareCallHierarchy", position)
           if (operation === "prepare") return items
           if (!Array.isArray(items) || items.length === 0) return []
           const method = operation === "incoming" ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls"
-          return client.request(method, { item: items[0] })
+          return request(method, { item: items[0] })
         })
         if (results.successes.length === 0) {
           const failure = results.failures[0]
@@ -689,6 +793,7 @@ const layer = Layer.effect(
       const now = Date.now()
       const relative = (root: string) => paths.relative(location.directory, root) || "."
       return state.get().servers.map((server) => {
+        const definition = JSON.stringify(server)
         const entries = [...clients.values()].filter(
           (entry) =>
             entry.server.name === server.name &&
@@ -702,8 +807,7 @@ const layer = Layer.effect(
           roots.set(root, { root, state: "connected" })
         }
         for (const entry of broken.values()) {
-          if (entry.until <= now || entry.name !== server.name) continue
-          if (entry.error.server !== server.name) continue
+          if (entry.until <= now || entry.name !== server.name || entry.definition !== definition) continue
           const root = relative(entry.root)
           roots.set(root, { root, state: "error" })
         }
@@ -716,27 +820,8 @@ const layer = Layer.effect(
     }
 
     return Service.of({
-      transform: (callback) =>
-        state.transform((editor) => {
-          callback(editor)
-          broken.clear()
-          reconcile(editor.list())
-          const next = editor
-            .list()
-            .map((server) => `${server.name}\0${JSON.stringify(server)}`)
-            .join("\n")
-          if (next !== lastServers) {
-            lastServers = next
-            changed()
-          }
-        }),
-      reload: () =>
-        Effect.tap(state.reload(), () =>
-          Effect.sync(() => {
-            broken.clear()
-            reconcile(state.get().servers)
-          }),
-        ),
+      transform: (callback) => state.transform((editor) => callback(editor)),
+      reload: () => state.reload(),
       onChange: (listener) =>
         Effect.sync(() => {
           listeners.add(listener)

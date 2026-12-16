@@ -1,7 +1,7 @@
 export * as Diagnostic from "./diagnostic.js"
 
 import type { Lsp } from "@opencode/schema/lsp"
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
 
 export interface DiagnosticsService {
   readonly diagnostics: (input: {
@@ -30,7 +30,11 @@ export const collect = (
 ) => {
   if (!service) return Effect.succeed([] as readonly Lsp.Diagnostic[])
   return service.diagnostics({ ...input, ...(timeoutMs !== undefined ? { timeoutMs } : {}) }).pipe(
-    Effect.catch(() => Effect.succeed([] as readonly Lsp.Diagnostic[])),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.failCause(cause)
+        : Effect.succeed([] as readonly Lsp.Diagnostic[]),
+    ),
   )
 }
 
@@ -49,7 +53,9 @@ export const collectAll = (service: AllDiagnosticsService | undefined) => {
 /** Starts the server matching a read file without waiting for diagnostics. */
 export const touch = (service: TouchService | undefined, file: string) => {
   if (!service) return Effect.void
-  return service.touch(file).pipe(Effect.catch(() => Effect.void))
+  return service.touch(file).pipe(
+    Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.void)),
+  )
 }
 
 export function severityLabel(severity?: number) {

@@ -2,9 +2,11 @@ export * as LspTool from "./lsp.js"
 
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { ToolFailure } from "@opencode/ai/effect"
+import { containsDirectory } from "@opencode/util/path"
 import { isRecord } from "@opencode/util/record"
 import { Effect, Schema } from "effect"
 import { FileAccess } from "../../file-access.js"
+import { Location } from "../../location.js"
 import { Lsp } from "../../lsp.js"
 import { Permission } from "../../permission.js"
 import DESCRIPTION from "../lsp.txt"
@@ -62,6 +64,7 @@ export const Plugin = {
     const access = yield* FileAccess.Service
     const lsp = yield* Lsp.Service
     const permission = yield* Permission.Service
+    const location = yield* Location.Service
 
     yield* ctx.tool
       .transform((editor) =>
@@ -84,9 +87,14 @@ export const Plugin = {
               const character = input.character ?? 1
               const target = yield* access.resolve({ path: input.filePath, kind: "file" })
               const file = target.absolute
+              if (!containsDirectory(location.project.directory, file)) {
+                return yield* new ToolFailure({
+                  message: `File is outside the workspace: ${file}`,
+                })
+              }
               const metadata =
                 input.operation === "workspaceSymbol"
-                  ? { operation: input.operation }
+                  ? { operation: input.operation, filePath: file }
                   : input.operation === "documentSymbol"
                     ? { operation: input.operation, filePath: file }
                     : {

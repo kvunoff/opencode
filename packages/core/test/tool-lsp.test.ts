@@ -14,6 +14,7 @@ import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
+import { attach } from "@opencode/core/lsp/runtime-server"
 import { Permission } from "@opencode/core/permission"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -309,7 +310,7 @@ describe("LspTool", () => {
                 )
                 expect(failure).toContain("File is outside the workspace:")
                 expect(fixture.assertions.filter((item) => item.action === "external_directory")).toEqual([])
-                expect(fixture.assertions).toMatchObject([{ action: "lsp" }])
+                expect(fixture.assertions.filter((item) => item.action === "lsp")).toEqual([])
               }),
             ),
           ),
@@ -370,6 +371,10 @@ describe("LspTool", () => {
               if (settled.status !== "completed") return
               expect(settled.output).toContain("fakeWorkspaceSymbol:sym")
               expect(settled.output).toContain("secondWorkspaceSymbol")
+              expect(fixture.assertions.at(-1)?.metadata).toMatchObject({
+                operation: "workspaceSymbol",
+                filePath: path.join(tmp.path, "first.fake"),
+              })
             }),
           ),
         ),
@@ -404,6 +409,26 @@ describe("LspTool", () => {
 })
 
 describe("LSP diagnostics in mutation tools", () => {
+  it.live("write still completes when language server preparation fails", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      return withTool(tmp.path, fixture, ({ registry, lsp }) =>
+        Effect.gen(function* () {
+          const server = attach(
+            { name: "fake-prepare-defect", command: ["fake-prepare-defect"], extensions: [".fake"] },
+            () => Effect.die(new Error("prepare exploded")),
+          )
+          yield* lsp.transform((editor) => editor.set(server))
+          const settled = yield* executeTool(
+            registry,
+            call("write", { path: "safe.fake", content: "still written" }, "call-write-defect"),
+          )
+          expect(settled.status).toBe("completed")
+        }),
+      )
+    }),
+  )
+
   it.live("write returns an error diagnostic block and metadata", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()

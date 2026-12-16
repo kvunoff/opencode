@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import { Config } from "../../config.js"
 import type { Lsp as Schema } from "@opencode/schema/lsp"
 import { Lsp } from "../../lsp.js"
+import { inheritRuntime } from "../../lsp/runtime-server.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
 
 const builtinServers = new Set(builtinServerIds)
@@ -38,21 +39,28 @@ export const Plugin = define({
           continue
         }
         const existing = editor.get(name)
-        const server: Schema.Server = {
-          name,
-          command: [...entry.command],
-          extensions: entry.extensions ?? existing?.extensions ?? [],
-          ...(existing?.markers ? { markers: existing.markers } : {}),
-          ...(existing?.excludeMarkers ? { excludeMarkers: existing.excludeMarkers } : {}),
-          ...(existing?.strict ? { strict: existing.strict } : {}),
-          ...(existing?.languageIds ? { languageIds: existing.languageIds } : {}),
-          ...(existing?.refresh ? { refresh: existing.refresh } : {}),
-          ...(existing?.timeoutMs !== undefined ? { timeoutMs: existing.timeoutMs } : {}),
-          ...(existing?.env || entry.env ? { env: { ...existing?.env, ...entry.env } } : {}),
-          ...(entry.initialization ?? existing?.initialization
-            ? { initialization: entry.initialization ?? existing?.initialization }
-            : {}),
-        }
+        const server: Schema.Server = inheritRuntime(
+          {
+            name,
+            command: [...entry.command],
+            extensions: entry.extensions ?? existing?.extensions ?? [],
+            ...(existing?.markers ? { markers: existing.markers } : {}),
+            ...(existing?.excludeMarkers ? { excludeMarkers: existing.excludeMarkers } : {}),
+            ...(existing?.strict ? { strict: existing.strict } : {}),
+            ...(existing?.languageIds ? { languageIds: existing.languageIds } : {}),
+            ...(existing?.refresh ? { refresh: existing.refresh } : {}),
+            ...(existing?.timeoutMs !== undefined ? { timeoutMs: existing.timeoutMs } : {}),
+            ...(existing?.env || entry.env ? { env: { ...existing?.env, ...entry.env } } : {}),
+            ...(entry.initialization ?? existing?.initialization
+              ? { initialization: entry.initialization ?? existing?.initialization }
+              : {}),
+          },
+          existing ?? { name, command: [] },
+          {
+            // An explicit configured command replaces built-in binary discovery and installation.
+            prepare: existing !== undefined && JSON.stringify(entry.command) === JSON.stringify(existing.command),
+          },
+        )
         editor.set(server)
       }
     })
