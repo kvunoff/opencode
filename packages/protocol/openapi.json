@@ -11571,6 +11571,7 @@
                     "installation.updated",
                     "installation.update-available",
                     "vcs.branch.updated",
+                    "lsp.updated",
                     "mcp.status.changed",
                     "mcp.resources.changed",
                     "experimental.mcp.event"
@@ -11689,6 +11690,7 @@
                           "installation.updated",
                           "installation.update-available",
                           "vcs.branch.updated",
+                          "lsp.updated",
                           "mcp.status.changed",
                           "mcp.resources.changed",
                           "experimental.mcp.event"
@@ -33176,6 +33178,9 @@
             "$ref": "#/components/schemas/vcs.branch.updated"
           },
           {
+            "$ref": "#/components/schemas/lsp.updated"
+          },
+          {
             "$ref": "#/components/schemas/mcp.status.changed"
           },
           {
@@ -34474,6 +34479,34 @@
           "type": {
             "type": "string",
             "enum": ["location.shutdown"]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location.Ref"
+          },
+          "data": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": ["id", "created", "type", "data"],
+        "additionalProperties": false
+      },
+      "lsp.updated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Event.ID"
+          },
+          "created": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["lsp.updated"]
           },
           "location": {
             "$ref": "#/components/schemas/Location.Ref"

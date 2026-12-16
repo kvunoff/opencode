@@ -2326,6 +2326,7 @@ export type EventSubscribeInput = {
         | "installation.updated"
         | "installation.update-available"
         | "vcs.branch.updated"
+        | "lsp.updated"
         | "mcp.status.changed"
         | "mcp.resources.changed"
         | "experimental.mcp.event"

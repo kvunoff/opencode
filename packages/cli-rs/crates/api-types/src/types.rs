@@ -10081,6 +10081,22 @@ pub struct VcsBranchUpdated {
     pub data: VcsBranchUpdatedData,
 }
 
+/// Any value but `null`.
+pub type LspUpdatedData = crate::de::NotNull;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LspUpdated {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::LspUpdated,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: LspUpdatedData,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct McpStatusChangedData {
     pub server: String,
@@ -10343,6 +10359,7 @@ pub enum V2Event {
     InstallationUpdated(InstallationUpdated),
     InstallationUpdateAvailable(InstallationUpdateAvailable),
     VcsBranchUpdated(VcsBranchUpdated),
+    LspUpdated(LspUpdated),
     McpStatusChanged(McpStatusChanged),
     McpResourcesChanged(McpResourcesChanged),
     ExperimentalMcpEvent(ExperimentalMcpEvent),
@@ -10466,6 +10483,7 @@ impl V2Event {
             Some("installation.updated") => raw.variant().map(Self::InstallationUpdated),
             Some("installation.update-available") => raw.variant().map(Self::InstallationUpdateAvailable),
             Some("vcs.branch.updated") => raw.variant().map(Self::VcsBranchUpdated),
+            Some("lsp.updated") => raw.variant().map(Self::LspUpdated),
             Some("mcp.status.changed") => raw.variant().map(Self::McpStatusChanged),
             Some("mcp.resources.changed") => raw.variant().map(Self::McpResourcesChanged),
             Some("experimental.mcp.event") => raw.variant().map(Self::ExperimentalMcpEvent),
@@ -10585,6 +10603,7 @@ impl V2Event {
             Self::InstallationUpdated(value) => value.r#type.as_str(),
             Self::InstallationUpdateAvailable(value) => value.r#type.as_str(),
             Self::VcsBranchUpdated(value) => value.r#type.as_str(),
+            Self::LspUpdated(value) => value.r#type.as_str(),
             Self::McpStatusChanged(value) => value.r#type.as_str(),
             Self::McpResourcesChanged(value) => value.r#type.as_str(),
             Self::ExperimentalMcpEvent(value) => value.r#type.as_str(),
@@ -10702,6 +10721,7 @@ impl V2Event {
             Self::InstallationUpdated(value) => value.id.as_str(),
             Self::InstallationUpdateAvailable(value) => value.id.as_str(),
             Self::VcsBranchUpdated(value) => value.id.as_str(),
+            Self::LspUpdated(value) => value.id.as_str(),
             Self::McpStatusChanged(value) => value.id.as_str(),
             Self::McpResourcesChanged(value) => value.id.as_str(),
             Self::ExperimentalMcpEvent(value) => value.id.as_str(),
@@ -10819,6 +10839,7 @@ impl V2Event {
             Self::InstallationUpdated(value) => Some(value.created),
             Self::InstallationUpdateAvailable(value) => Some(value.created),
             Self::VcsBranchUpdated(value) => Some(value.created),
+            Self::LspUpdated(value) => Some(value.created),
             Self::McpStatusChanged(value) => Some(value.created),
             Self::McpResourcesChanged(value) => Some(value.created),
             Self::ExperimentalMcpEvent(value) => Some(value.created),
@@ -10935,6 +10956,7 @@ impl V2Event {
             Self::InstallationUpdated(value) => value.metadata.as_ref(),
             Self::InstallationUpdateAvailable(value) => value.metadata.as_ref(),
             Self::VcsBranchUpdated(value) => value.metadata.as_ref(),
+            Self::LspUpdated(value) => value.metadata.as_ref(),
             Self::McpStatusChanged(value) => value.metadata.as_ref(),
             Self::McpResourcesChanged(value) => value.metadata.as_ref(),
             Self::ExperimentalMcpEvent(value) => value.metadata.as_ref(),
@@ -11052,6 +11074,7 @@ impl V2Event {
             | Self::InstallationUpdated(_)
             | Self::InstallationUpdateAvailable(_)
             | Self::VcsBranchUpdated(_)
+            | Self::LspUpdated(_)
             | Self::McpStatusChanged(_)
             | Self::McpResourcesChanged(_)
             | Self::ExperimentalMcpEvent(_)
@@ -11169,6 +11192,7 @@ impl V2Event {
             | Self::InstallationUpdated(_)
             | Self::InstallationUpdateAvailable(_)
             | Self::VcsBranchUpdated(_)
+            | Self::LspUpdated(_)
             | Self::McpStatusChanged(_)
             | Self::McpResourcesChanged(_)
             | Self::ExperimentalMcpEvent(_)
@@ -11286,6 +11310,7 @@ impl V2Event {
             | Self::InstallationUpdated(_)
             | Self::InstallationUpdateAvailable(_)
             | Self::VcsBranchUpdated(_)
+            | Self::LspUpdated(_)
             | Self::McpStatusChanged(_)
             | Self::McpResourcesChanged(_)
             | Self::ExperimentalMcpEvent(_)
@@ -11405,6 +11430,7 @@ pub enum EventKind {
     InstallationUpdated,
     InstallationUpdateAvailable,
     VcsBranchUpdated,
+    LspUpdated,
     McpStatusChanged,
     McpResourcesChanged,
     ExperimentalMcpEvent,
@@ -11418,7 +11444,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// How many kinds there are, `Unknown` included.
-    pub const COUNT: usize = 111;
+    pub const COUNT: usize = 112;
 
     /// The kind an event whose `type` is `tag` decodes to.
     pub fn from_tag(tag: &str) -> Self {
@@ -11525,6 +11551,7 @@ impl EventKind {
             "installation.updated" => Self::InstallationUpdated,
             "installation.update-available" => Self::InstallationUpdateAvailable,
             "vcs.branch.updated" => Self::VcsBranchUpdated,
+            "lsp.updated" => Self::LspUpdated,
             "mcp.status.changed" => Self::McpStatusChanged,
             "mcp.resources.changed" => Self::McpResourcesChanged,
             "experimental.mcp.event" => Self::ExperimentalMcpEvent,
@@ -11649,6 +11676,7 @@ impl V2Event {
             Self::InstallationUpdated(_) => EventKind::InstallationUpdated,
             Self::InstallationUpdateAvailable(_) => EventKind::InstallationUpdateAvailable,
             Self::VcsBranchUpdated(_) => EventKind::VcsBranchUpdated,
+            Self::LspUpdated(_) => EventKind::LspUpdated,
             Self::McpStatusChanged(_) => EventKind::McpStatusChanged,
             Self::McpResourcesChanged(_) => EventKind::McpResourcesChanged,
             Self::ExperimentalMcpEvent(_) => EventKind::ExperimentalMcpEvent,
@@ -16086,17 +16114,17 @@ pub mod tag {
         Inline = "inline", InstallationUpdateAvailable = "installation.update-available",
         InstallationUpdated = "installation.updated", Integer = "integer", IntegrationUpdated = "integration.updated",
         Iroh = "iroh", Json = "json", Key = "key", Local = "local", LocationShutdown = "location.shutdown",
-        LocationSwitched = "location-switched", LogSynced = "log.synced", McpResourcesChanged = "mcp.resources.changed",
-        McpStatusChanged = "mcp.status.changed", ModelSwitched = "model-switched", ModelUpdated = "model.updated",
-        ModelsDevRefreshed = "models-dev.refreshed", Move = "move", Multiselect = "multiselect", Native = "native",
-        NeedsAuth = "needs_auth", None = "none", Number = "number", Oauth = "oauth", Offline = "offline", Oidc = "oidc",
-        Online = "online", Package = "package", Pending = "pending", PermissionAsked = "permission.asked",
-        PermissionReplied = "permission.replied", PersistentPtyAdded = "persistent-pty.added",
-        PersistentPtyRemoved = "persistent-pty.removed", PersistentPtyUpdated = "persistent-pty.updated",
-        PluginUpdated = "plugin.updated", Predicate = "predicate", ProjectUpdated = "project.updated",
-        Prompt = "prompt", ProtocolError = "protocol-error", ProtocolMismatch = "protocol-mismatch",
-        ProviderUpdated = "provider.updated", PtyCreated = "pty.created", PtyDeleted = "pty.deleted",
-        PtyExited = "pty.exited", PtyUpdated = "pty.updated", Reasoning = "reasoning",
+        LocationSwitched = "location-switched", LogSynced = "log.synced", LspUpdated = "lsp.updated",
+        McpResourcesChanged = "mcp.resources.changed", McpStatusChanged = "mcp.status.changed",
+        ModelSwitched = "model-switched", ModelUpdated = "model.updated", ModelsDevRefreshed = "models-dev.refreshed",
+        Move = "move", Multiselect = "multiselect", Native = "native", NeedsAuth = "needs_auth", None = "none",
+        Number = "number", Oauth = "oauth", Offline = "offline", Oidc = "oidc", Online = "online", Package = "package",
+        Pending = "pending", PermissionAsked = "permission.asked", PermissionReplied = "permission.replied",
+        PersistentPtyAdded = "persistent-pty.added", PersistentPtyRemoved = "persistent-pty.removed",
+        PersistentPtyUpdated = "persistent-pty.updated", PluginUpdated = "plugin.updated", Predicate = "predicate",
+        ProjectUpdated = "project.updated", Prompt = "prompt", ProtocolError = "protocol-error",
+        ProtocolMismatch = "protocol-mismatch", ProviderUpdated = "provider.updated", PtyCreated = "pty.created",
+        PtyDeleted = "pty.deleted", PtyExited = "pty.exited", PtyUpdated = "pty.updated", Reasoning = "reasoning",
         ReferenceUpdated = "reference.updated", Remote = "remote", Retry = "retry", Running = "running",
         Score = "score", Sdk = "sdk", ServerConnected = "server.connected",
         SessionAgentSelected = "session.agent.selected", SessionArchived = "session.archived",

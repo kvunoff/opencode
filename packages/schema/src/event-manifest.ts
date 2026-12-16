@@ -85,6 +85,7 @@ export const ServerDefinitions = Event.inventory(
   ...TuiEvent.Definitions,
   ...InstallationEvent.Definitions,
   ...VcsEvent.Definitions,
+  ...LspEvent.Definitions,
   McpEvent.StatusChanged,
   McpEvent.ResourcesChanged,
   McpEvent.ExperimentalEvent,

@@ -2596,6 +2596,15 @@ export type VcsBranchUpdated = {
   data: { branch?: string }
 }
 
+export type LspUpdated = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "lsp.updated"
+  location?: LocationRef
+  data: {}
+}
+
 export type McpStatusChanged = {
   id: EventID
   created: number
@@ -3691,6 +3700,7 @@ export type V2Event =
   | InstallationUpdated
   | InstallationUpdateAvailable
   | VcsBranchUpdated
+  | LspUpdated
   | McpStatusChanged
   | McpResourcesChanged
   | ExperimentalMcpEvent
@@ -5356,6 +5366,7 @@ export type EventSubscribeInput = {
         | "installation.updated"
         | "installation.update-available"
         | "vcs.branch.updated"
+        | "lsp.updated"
         | "mcp.status.changed"
         | "mcp.resources.changed"
         | "experimental.mcp.event"
