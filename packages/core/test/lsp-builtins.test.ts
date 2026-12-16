@@ -135,4 +135,69 @@ describe("built-in LSP servers", () => {
       )
     }),
   )
+  it.live("gopls prefers the nearest go.work root over a nested go.mod", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const marker = path.join(tmp.path, "gopls-cwd.log")
+      const sub = path.join(tmp.path, "service")
+      const file = path.join(sub, "main.go")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.mkdir(sub)
+        await fs.writeFile(path.join(tmp.path, "go.work"), "go 1.24\nuse ./service\n")
+        await fs.writeFile(path.join(sub, "go.mod"), "module example.com/service\n")
+        await fs.writeFile(file, "package main\n")
+        await fs.writeFile(
+          path.join(bin, "gopls"),
+          `#!/bin/sh\necho "$PWD" >> "${marker}"\nexec "${process.execPath}" "${fakeLsp}" "$@"\n`,
+        )
+        await fs.chmod(path.join(bin, "gopls"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:${process.env.PATH ?? ""}` }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              yield* service.diagnostics({ file, timeoutMs: 1000 })
+              const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+              expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(yield* Effect.promise(() => fs.realpath(tmp.path)))
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("kotlin-ls prefers a parent settings.gradle over a nested build.gradle", () =>
+    withTempDir((tmp) => {
+      const marker = path.join(tmp.path, "kotlin-cwd.log")
+      const sub = path.join(tmp.path, "module")
+      const file = path.join(sub, "main.kt")
+      return Effect.gen(function* () {
+        const global = yield* Global.Service
+        const distPath = path.join(global.bin, "kotlin-ls")
+        const launcher = path.join(distPath, path.sep === "\\" ? "kotlin-lsp.cmd" : "kotlin-lsp.sh")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(sub)
+          await fs.mkdir(distPath, { recursive: true })
+          await fs.writeFile(path.join(tmp.path, "settings.gradle"), "rootProject.name = 'app'\n")
+          await fs.writeFile(path.join(sub, "build.gradle"), "plugins {}\n")
+          await fs.writeFile(file, "fun main() {}\n")
+          await fs.writeFile(
+            launcher,
+            `#!/bin/sh\necho "$PWD" >> "${marker}"\nexec "${process.execPath}" "${fakeLsp}" "$@"\n`,
+          )
+          await fs.chmod(launcher, 0o755)
+        })
+        const service = yield* Lsp.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        yield* service.diagnostics({ file, timeoutMs: 1000 })
+        const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+        expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(yield* Effect.promise(() => fs.realpath(tmp.path)))
+      }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })])))
+    }),
+  )
+
 })

@@ -17,6 +17,8 @@ const errorMethod = value("error")
 const empty = flag("empty")
 const crashMarker = value("crash-marker")
 const initFailure = value("init-failure")
+const cwdFile = value("cwd-file")
+if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
 let registered = false
 

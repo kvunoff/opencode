@@ -403,6 +403,37 @@ it.live("caches failed initialization briefly instead of respawning on every cal
   }),
 )
 
+it.live("resolves glob root markers", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const root = path.join(location.directory, "glob-project")
+    const nested = path.join(root, "packages", "app")
+    const marker = path.join(root, "project.special")
+    const cwdFile = path.join(location.directory, "glob-cwd.log")
+    const file = path.join(nested, "sample.fake")
+    yield* Effect.promise(async () => {
+      await fs.mkdir(nested, { recursive: true })
+      await fs.writeFile(marker, "x")
+      await fs.writeFile(file, "x")
+    })
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-glob-root",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--cwd-file=${cwdFile}`,
+        ],
+        extensions: [".fake"],
+        markers: ["*.special"],
+      }),
+    )
+    yield* service.diagnostics({ file })
+    expect((yield* Effect.promise(() => fs.readFile(cwdFile, "utf8"))).trim()).toBe(root)
+  }),
+)
+
 it.live("reports a readable error for unknown extensions", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

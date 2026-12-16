@@ -263,7 +263,8 @@ export function make(services: Services): Schema.Server[] {
         // Like V1, TypeScript requires the project's own typescript dependency so tsserver matches it.
         const tsdk = yield* h.typescriptTsdk(root)
         if (!tsdk) return undefined
-        const bin = yield* h.npmWhich("typescript-language-server")
+        let bin = h.whichCmd("typescript-language-server")
+        if (!bin) bin = yield* h.npmWhich("typescript-language-server")
         if (!bin) return undefined
         return {
           command: [bin, "--stdio"],
@@ -428,6 +429,19 @@ export function make(services: Services): Schema.Server[] {
         }
         return { command: [bin] }
       }),
+  )
+  attachRoot(gopls, ({ boundary, directory, exists: check, path: paths }) =>
+    Effect.gen(function* () {
+      // V1 picks the nearest go.work, otherwise the project root.
+      let current = directory
+      while (true) {
+        if (yield* check(paths.join(current, "go.work"))) return current
+        if (current === boundary) return boundary
+        const parent = paths.dirname(current)
+        if (parent === current || !parent.startsWith(boundary)) return boundary
+        current = parent
+      }
+    }),
   )
 
   const rubocop = h.make(
@@ -697,7 +711,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "sourcekit-lsp",
       extensions: [".swift", ".objc", ".objcpp"],
-      ...NearestRoot(["Package.swift"]),
+      ...NearestRoot(["Package.swift", "*.xcodeproj", "*.xcworkspace"]),
     },
     () =>
       Effect.gen(function* () {
@@ -1004,6 +1018,23 @@ export function make(services: Services): Schema.Server[] {
         return { command: [launcher, "--stdio"] }
       }),
   )
+  attachRoot(kotlin, ({ boundary, directory, exists: check, path: paths }) =>
+    Effect.gen(function* () {
+      let current = directory
+      const search = Effect.gen(function* () {
+        while (true) {
+          for (const marker of ["settings.gradle.kts", "settings.gradle"]) {
+            if (yield* check(paths.join(current, marker))) return current
+          }
+          if (current === boundary) return undefined
+          const parent = paths.dirname(current)
+          if (parent === current || !parent.startsWith(boundary)) return undefined
+          current = parent
+        }
+      })
+      return (yield* search) ?? boundary
+    }),
+  )
 
   const yaml = h.make(
     {
@@ -1148,7 +1179,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "terraform",
       extensions: [".tf", ".tfvars"],
-      markers: [".terraform.lock.hcl", "terraform.tfstate"],
+      markers: [".terraform.lock.hcl", "terraform.tfstate", "*.tf"],
     },
     () =>
       Effect.gen(function* () {
@@ -1319,7 +1350,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "haskell-language-server",
       extensions: [".hs", ".lhs"],
-      markers: ["stack.yaml", "cabal.project", "hie.yaml"],
+      markers: ["stack.yaml", "cabal.project", "hie.yaml", "*.cabal"],
     },
     () =>
       Effect.gen(function* () {
@@ -1333,7 +1364,7 @@ export function make(services: Services): Schema.Server[] {
     {
       name: "julials",
       extensions: [".jl"],
-      ...NearestRoot(["Project.toml", "Manifest.toml"]),
+      ...NearestRoot(["Project.toml", "Manifest.toml", "*.jl"]),
     },
     () =>
       Effect.gen(function* () {

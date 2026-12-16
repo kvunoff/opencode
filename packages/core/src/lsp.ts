@@ -193,12 +193,31 @@ const layer = Layer.effect(
     const exists = (file: string) =>
       Environment.exists(environment.files, file).pipe(Effect.mapError((error) => fail(error, undefined, file)))
 
+    const markerMatcher = (marker: string) => {
+      if (!marker.includes("*")) return undefined
+      const pattern = marker
+        .split("*")
+        .map((part) => part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&"))
+        .join(".*")
+      return new RegExp(`^${pattern}$`)
+    }
+
+    const matchesMarker = (directory: string, marker: string) =>
+      Effect.gen(function* () {
+        const matcher = markerMatcher(marker)
+        if (!matcher) return yield* exists(paths.join(directory, marker))
+        const entries = yield* environment.files.list(directory).pipe(
+          Effect.catch(() => Effect.succeed([] as readonly { readonly name: string }[])),
+        )
+        return entries.some((entry) => matcher.test(entry.name))
+      })
+
     const findUp = (start: string, boundary: string, markers: readonly string[]) =>
       Effect.gen(function* () {
         let current = start
         while (true) {
           for (const marker of markers) {
-            if (yield* exists(paths.join(current, marker))) return current
+            if (yield* matchesMarker(current, marker)) return current
           }
           if (current === boundary) return undefined
           const parent = paths.dirname(current)
