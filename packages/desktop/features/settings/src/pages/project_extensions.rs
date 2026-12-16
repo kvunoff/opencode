@@ -7,6 +7,7 @@
 
 use opencode_i18n::t;
 use opencode_kit::integration::{McpServer, McpStatus};
+use opencode_kit::lsp::LspStatus;
 use opencode_kit::model::{ConsoleMcp, Project, SkillInfo};
 use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
@@ -45,6 +46,14 @@ pub struct Lsp {
 /// `(server_skills, project_skills)` loaded for a project's Extensions tab.
 pub type SkillPairs = (Vec<SkillInfo>, Vec<SkillInfo>);
 
+/// One row of the LSP tab: a configured or runtime-listed server and its live status.
+struct LspRow {
+    name: String,
+    extensions: Vec<String>,
+    disabled: bool,
+    status: Option<LspStatus>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub dir: String,
@@ -59,6 +68,8 @@ pub struct State {
     sources: ConsoleSources,
     /// The folder's configured servers, whether LSP is off, or a failed read.
     lsps: Option<Result<(bool, Vec<Lsp>), ()>>,
+    /// Live server status from `GET /api/experimental/lsp/status`, when the route answered.
+    lsp_status: Option<Vec<LspStatus>>,
 }
 
 impl State {
@@ -68,12 +79,20 @@ impl State {
         skills: Option<SkillPairs>,
         sources: Result<Vec<ConsoleMcp>, ()>,
         lsps: Result<(bool, Vec<Lsp>), ()>,
+        lsp_status: Option<Vec<LspStatus>>,
     ) {
         self.plugins = Some(plugins);
         // A failed read keeps the lists already read, as Desktop's location data does.
         self.skills = skills.or(self.skills.take());
         self.sources.apply(sources);
         self.lsps = Some(lsps);
+        if let Some(status) = lsp_status {
+            self.lsp_status = Some(status);
+        }
+    }
+
+    pub(crate) fn apply_lsp_status(&mut self, status: Vec<LspStatus>) {
+        self.lsp_status = Some(status);
     }
 }
 
@@ -103,6 +122,18 @@ pub fn on_updated(s: &mut dyn SettingsHost, event_dir: Option<&str>) {
     }
     let dir = dir.clone();
     s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::LoadProjectExtensions { dir }));
+}
+
+/// Refreshes the live LSP status when an `lsp.updated` event arrives while Extensions is open.
+pub fn on_lsp_updated(s: &mut dyn SettingsHost) {
+    if !s.settings_open() {
+        return;
+    }
+    let Page::Project(dir, super::project::Tab::Extensions) = &s.settings_pages().page else {
+        return;
+    };
+    let dir = dir.clone();
+    s.spawn_job(SettingsJob::ActiveServer(SettingsRequest::LoadProjectLspStatus { dir }));
 }
 
 /// The language servers a configuration's documents name, a later document's entry over an
@@ -184,7 +215,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal, x: &Project) -> El {
             };
             section_with::<H>(s, p, "skills", skills_link::<H>(p, BODY), own.is_empty(), None, split("skills", &own, &shared, make_rows), st.sources.failed())
         }
-        Tab::Lsps => lsps::<H>(p, st.lsps.as_ref()),
+        Tab::Lsps => lsps::<H>(p, st.lsps.as_ref(), st.lsp_status.as_deref()),
     };
     let content = col()
         .key("settings-project-extensions")
@@ -302,12 +333,60 @@ fn manage(p: &Pal) -> El {
     text(t!("settings.extensions.manageConfig")).font(BODY).color(p.muted)
 }
 
-fn lsps<H: SettingsHost + 'static>(p: &Pal, read: Option<&Result<(bool, Vec<Lsp>), ()>>) -> El {
+fn sorted_lsp_rows(servers: &[Lsp], status: Option<&[LspStatus]>) -> Vec<LspRow> {
+    let mut rows: Vec<LspRow> = Vec::new();
+    if let Some(list) = status {
+        for item in list {
+            let configured = servers.iter().find(|server| server.name == item.name);
+            if configured.is_none() && item.running == 0 && !item.failed() {
+                continue;
+            }
+            rows.push(LspRow {
+                name: item.name.clone(),
+                extensions: configured.map(|server| server.extensions.clone()).unwrap_or_default(),
+                disabled: configured.is_some_and(|server| server.disabled),
+                status: Some(item.clone()),
+            });
+        }
+    }
+    for item in servers {
+        if rows.iter().any(|row| row.name == item.name) {
+            continue;
+        }
+        rows.push(LspRow {
+            name: item.name.clone(),
+            extensions: item.extensions.clone(),
+            disabled: item.disabled,
+            status: None,
+        });
+    }
+    rows.sort_by(|a, b| rune::text::compare_names(&a.name, &b.name));
+    rows
+}
+
+fn lsp_state(row: &LspRow, p: &Pal) -> (&'static str, rune::Color) {
+    if row.disabled {
+        return (t!("project.settings.extensions.lsp.status.disabled"), p.muted);
+    }
+    match &row.status {
+        Some(status) if status.failed() => (t!("rune.settings.project.lsp.status.error"), p.danger),
+        Some(status) if status.running > 0 => (t!("rune.settings.project.lsp.status.running"), p.success),
+        Some(_) => (t!("rune.settings.project.lsp.status.idle"), p.muted),
+        None => (t!("project.settings.extensions.lsp.status.enabled"), p.muted),
+    }
+}
+
+fn lsps<H: SettingsHost + 'static>(
+    p: &Pal,
+    read: Option<&Result<(bool, Vec<Lsp>), ()>>,
+    status: Option<&[LspStatus]>,
+) -> El {
     let (disabled, servers) = match read {
         Some(Ok((d, list))) => (*d, list.as_slice()),
         _ => (false, &[][..]),
     };
-    let empty = servers.is_empty();
+    let rows = sorted_lsp_rows(servers, status);
+    let empty = rows.is_empty();
     let (title, about) = match (empty, disabled) {
         (true, true) => (t!("project.settings.extensions.lsp.disabled.title"), Some(t!("project.settings.extensions.lsp.disabled.description"))),
         (true, false) => (t!("project.settings.extensions.lsp.empty.title"), Some(t!("project.settings.extensions.lsp.empty.description"))),
@@ -322,20 +401,24 @@ fn lsps<H: SettingsHost + 'static>(p: &Pal, read: Option<&Result<(bool, Vec<Lsp>
             c = c.child(load_failed::<H>(p, "project-lsp-failed", failed, retry, retry_project));
         }
         Some(Ok(_)) if !empty => {
-            let rows = servers
+            let rows = rows
                 .iter()
                 .map(|l| {
+                    let failed: Vec<&str> = l.status.as_ref().map(|status| status.failed_roots().collect()).unwrap_or_default();
                     let copy = col()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
                         .child(text(l.name.clone()).font(NAME).color(p.text).truncate().help_when_truncated(l.name.clone()).help_above())
-                        .children((!l.extensions.is_empty()).then(|| text(l.extensions.join(", ")).font(BODY).color(p.muted).wrap()));
-                    let status = if l.disabled { t!("project.settings.extensions.lsp.status.disabled") } else { t!("project.settings.extensions.lsp.status.enabled") };
+                        .children((!l.extensions.is_empty()).then(|| text(l.extensions.join(", ")).font(BODY).color(p.muted).wrap()))
+                        .children((!failed.is_empty()).then(|| {
+                            text(t!("rune.settings.project.lsp.failedRoots", roots = failed.join(", "))).font(BODY).color(p.danger).wrap()
+                        }));
+                    let (label, color) = lsp_state(l, p);
                     line(format!("settings-project-lsp-{}", l.name), 16.0)
                         .child(row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(icon(&ic::CODE, 16.0).color(p.icon_muted)).child(copy))
-                        .child(row().gap(6.0).center_y().child(text(status).font(STATUS).color(p.muted)))
+                        .child(row().gap(6.0).center_y().child(text(label).font(STATUS).color(color)))
                 })
                 .collect();
             c = c.child(catalog(p, "settings-project-lsps", rows));

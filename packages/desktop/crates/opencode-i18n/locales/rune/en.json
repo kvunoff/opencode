@@ -729,5 +729,9 @@
   "rune.settings.server.stopped.description": "Start {{server}} to view and change its settings.",
   "rune.settings.server.starting.title": "Connecting to {{server}}…",
   "rune.settings.server.starting.description": "{{server}} is starting. Its settings will appear here once it is ready.",
+  "rune.settings.project.lsp.status.running": "Running",
+  "rune.settings.project.lsp.status.idle": "Idle",
+  "rune.settings.project.lsp.status.error": "Error",
+  "rune.settings.project.lsp.failedRoots": "Failed roots: {{roots}}",
   "rune.sidebar.unsentDraft": "Unsent draft"
 }

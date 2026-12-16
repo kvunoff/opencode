@@ -4,6 +4,7 @@
 use opencode_i18n::t;
 use opencode_kit::client::{PluginEndpoint, Server};
 use opencode_kit::integration::location_query;
+use opencode_kit::lsp::LspStatus;
 use opencode_kit::model::{ConsoleMcp, EnvSecretScope, EnvSecretSummary, PluginInfo, Project, SkillInfo, console_mcps, parse_project, plugin_labels};
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::{WireError, WireKind};
@@ -57,6 +58,9 @@ pub enum SettingsRequest {
         target: String,
     },
     LoadProjectExtensions {
+        dir: String,
+    },
+    LoadProjectLspStatus {
         dir: String,
     },
     CheckProjectLocation {
@@ -203,6 +207,11 @@ pub enum SettingsReply {
         skills: Option<SkillPairs>,
         sources: Result<Vec<ConsoleMcp>, ()>,
         lsps: Result<(bool, Vec<Lsp>), ()>,
+        lsp_status: Option<Vec<LspStatus>>,
+    },
+    ProjectLspStatusLoaded {
+        dir: String,
+        status: Option<Vec<LspStatus>>,
     },
     ProjectLocationChecked {
         dir: String,
@@ -369,7 +378,12 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
                 (Ok(Some(entries)), Ok(active)) => Ok(console_mcps(&entries, active.as_deref())),
                 _ => Err(()),
             };
-            SettingsReply::ProjectExtensionsLoaded { dir, plugins, skills, sources, lsps }
+            let lsp_status = srv.lsp_status(Some(dir.as_str())).ok();
+            SettingsReply::ProjectExtensionsLoaded { dir, plugins, skills, sources, lsps, lsp_status }
+        }
+        SettingsRequest::LoadProjectLspStatus { dir } => {
+            let status = srv.lsp_status(Some(dir.as_str())).ok();
+            SettingsReply::ProjectLspStatusLoaded { dir, status }
         }
         SettingsRequest::CheckProjectLocation { dir } => {
             let path = format!("/api/location{}", location_query(Some(&dir)));
@@ -562,13 +576,23 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
             };
             extensions::dispatch_update(host, event, tx);
         }
-        SettingsReply::ProjectExtensionsLoaded { dir, plugins, skills, sources, lsps } => {
+        SettingsReply::ProjectExtensionsLoaded { dir, plugins, skills, sources, lsps, lsp_status } => {
             tx.instant();
             let st = &mut host.settings_pages_mut().project.extensions;
             if st.dir != dir {
                 return;
             }
-            st.apply_loaded(plugins, skills, sources, lsps);
+            st.apply_loaded(plugins, skills, sources, lsps, lsp_status);
+        }
+        SettingsReply::ProjectLspStatusLoaded { dir, status } => {
+            let st = &mut host.settings_pages_mut().project.extensions;
+            if st.dir != dir {
+                return;
+            }
+            if let Some(status) = status {
+                tx.instant();
+                st.apply_lsp_status(status);
+            }
         }
         SettingsReply::ProjectLocationChecked { dir, missing } => {
             let st = &host.settings_pages().project;

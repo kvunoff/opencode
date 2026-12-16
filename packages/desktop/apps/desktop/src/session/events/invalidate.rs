@@ -23,6 +23,7 @@ impl App {
                 | "agent.updated"
                 | "shell-select.updated"
                 | "env_secret.updated"
+                | "lsp.updated"
         ) {
             return false;
         }
@@ -101,6 +102,9 @@ impl App {
         if ty == "env_secret.updated" {
             crate::settings::pages::secrets::on_updated(self);
             changed = true;
+        }
+        if ty == "lsp.updated" {
+            crate::settings::pages::project_extensions::on_lsp_updated(self);
         }
         if matches!(ty, "config.updated" | "shell-select.updated") {
             // Re-read `GET /api/config` + `GET /api/config/shell` on next terminal launch
