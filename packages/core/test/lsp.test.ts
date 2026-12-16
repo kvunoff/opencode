@@ -434,6 +434,17 @@ it.live("resolves glob root markers", () =>
   }),
 )
 
+it.live("skips custom config servers without extensions", () =>
+  Effect.gen(function* () {
+    const service = yield* Lsp.Service
+    const info = decode({ lsp: { custom: { command: ["custom-lsp"] } } })
+    yield* ConfigLspPlugin.Plugin.effect(pluginHost(service)).pipe(
+      Effect.provide(Config.testLayer([new Document({ type: "document", info })])),
+    )
+    expect(service.status()).toEqual([])
+  }),
+)
+
 it.live("reports a readable error for unknown extensions", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

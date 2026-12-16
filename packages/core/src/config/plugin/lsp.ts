@@ -2,11 +2,14 @@ export * as ConfigLspPlugin from "./lsp.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Entry } from "@opencode/schema/config"
+import { builtinServerIds } from "@opencode/schema/config/lsp"
 import { Effect } from "effect"
 import { Config } from "../../config.js"
 import type { Lsp as Schema } from "@opencode/schema/lsp"
 import { Lsp } from "../../lsp.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
+
+const builtinServers = new Set(builtinServerIds)
 
 export const Plugin = define({
   id: "opencode.config.lsp",
@@ -26,6 +29,11 @@ export const Plugin = define({
 
       for (const [name, entry] of Object.entries(configured)) {
         if (!entry.command || entry.disabled) {
+          editor.remove(name)
+          continue
+        }
+        // Custom servers need extensions to be matched to files; built-ins carry their own definitions.
+        if (!builtinServers.has(name) && (!entry.extensions || entry.extensions.length === 0)) {
           editor.remove(name)
           continue
         }

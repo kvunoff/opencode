@@ -19,7 +19,7 @@ export const Entry = Schema.Union([Disabled, Server])
 
 // Keep this list aligned with the builtin servers in Core's LSP runtime.
 // Custom servers must declare extensions because the runtime cannot infer them.
-export const builtinServerIds = [
+const builtinServerIdList = [
   "deno",
   "typescript",
   "vue",
@@ -60,22 +60,7 @@ export const builtinServerIds = [
   "julials",
 ] as const
 
-const builtinSet: ReadonlySet<string> = new Set(builtinServerIds)
+export const builtinServerIds: ReadonlyArray<string> = builtinServerIdList
 
-/** Custom servers must declare extensions; built-in ids may rely on their bundled definitions. */
-export const requiresExtensionsForCustomServers = Schema.makeFilter<
-  boolean | Record<string, Schema.Schema.Type<typeof Entry>>
->((data) => {
-  if (typeof data === "boolean") return undefined
-  const ok = Object.entries(data).every(([id, config]) => {
-    if ("disabled" in config && config.disabled) return true
-    if (builtinSet.has(id)) return true
-    return "extensions" in config && Boolean(config.extensions)
-  })
-  return ok ? undefined : "For custom LSP servers, 'extensions' array is required."
-})
-
-export const Info = Schema.Union([Schema.Boolean, Schema.Record(Schema.String, Entry)]).check(
-  requiresExtensionsForCustomServers,
-)
+export const Info = Schema.Union([Schema.Boolean, Schema.Record(Schema.String, Entry)])
 export type Info = Schema.Schema.Type<typeof Info>
