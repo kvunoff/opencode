@@ -11,6 +11,10 @@ export interface DiagnosticsService {
   }) => Effect.Effect<readonly Lsp.Diagnostic[], unknown>
 }
 
+export interface AllDiagnosticsService extends DiagnosticsService {
+  readonly diagnosticsAll: () => Readonly<Record<string, readonly Lsp.Diagnostic[]>>
+}
+
 export interface TouchService extends DiagnosticsService {
   readonly touch: (file: string) => Effect.Effect<void, unknown>
 }
@@ -28,6 +32,18 @@ export const collect = (
   return service.diagnostics({ ...input, ...(timeoutMs !== undefined ? { timeoutMs } : {}) }).pipe(
     Effect.catch(() => Effect.succeed([] as readonly Lsp.Diagnostic[])),
   )
+}
+
+/** Cached diagnostics across every live server, keyed by absolute file path. */
+export const collectAll = (service: AllDiagnosticsService | undefined) => {
+  if (!service) return Effect.succeed({} as Readonly<Record<string, readonly Lsp.Diagnostic[]>>)
+  return Effect.sync(() => {
+    try {
+      return service.diagnosticsAll()
+    } catch {
+      return {}
+    }
+  })
 }
 
 /** Starts the server matching a read file without waiting for diagnostics. */

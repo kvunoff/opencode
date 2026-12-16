@@ -63,6 +63,16 @@ export const Plugin = {
               const issues = yield* Diagnostic.collect(lsp, { file: written.target })
               const block = Diagnostic.report(written.target, issues)
               if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
+              const all = yield* Diagnostic.collectAll(lsp)
+              let otherCount = 0
+              for (const [file, list] of Object.entries(all)) {
+                if (file === written.target) continue
+                if (otherCount >= Diagnostic.MAX_PROJECT_DIAGNOSTICS_FILES) break
+                const other = Diagnostic.report(file, list)
+                if (!other) continue
+                otherCount++
+                output += `\n\nLSP errors detected in other files:\n${other}`
+              }
               return {
                 output,
                 ...(issues.length > 0 ? { metadata: { diagnostics: issues } } : {}),

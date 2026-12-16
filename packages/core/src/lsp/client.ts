@@ -321,6 +321,8 @@ export class Client {
       }
     }
     this.session = null
+    this.pushDiagnostics.clear()
+    this.pullDiagnostics.clear()
     this.fail(new Error("language server disposed"), { keepDead: true })
     if (session) {
       this.notifyState()
@@ -521,6 +523,32 @@ export class Client {
 
   documentUri(file: string) {
     return this.uri(file)
+  }
+
+  cachedDiagnostics() {
+    const files = new Map<string, unknown[]>()
+    const uris = new Set([...this.pushDiagnostics.keys(), ...this.pullDiagnostics.keys()])
+    for (const uri of uris) {
+      const file = this.fileFromUri(uri)
+      if (!file) continue
+      const diagnostics = dedupeDiagnostics([
+        ...(this.pushDiagnostics.get(uri) ?? []),
+        ...(this.pullDiagnostics.get(uri) ?? []),
+      ])
+      if (diagnostics.length > 0) files.set(file, diagnostics)
+    }
+    return files
+  }
+
+  private fileFromUri(uri: string) {
+    if (!uri.startsWith("file://")) return undefined
+    try {
+      const raw = decodeURIComponent(uri.slice("file://".length))
+      if (this.path.sep === "\\" && /^\/[A-Za-z]:\//.test(raw)) return this.path.normalize(raw.slice(1))
+      return this.path.normalize(raw)
+    } catch {
+      return undefined
+    }
   }
 
   private async positionFile(file: string, line: number, character: number, text?: string) {
@@ -853,6 +881,7 @@ export class Client {
     const results: unknown[] = []
     const documentSupported = this.staticPull || this.documentPullSupported()
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
+    this.pullDiagnostics.delete(uri)
     if (workspaceSupported) {
       try {
         const workspace = await this.pullWorkspaceDiagnostics(deadline)
@@ -866,7 +895,8 @@ export class Client {
     if (documentSupported) {
       try {
         const diagnostics = await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
-        this.pullDiagnostics.set(uri, diagnostics)
+        const merged = dedupeDiagnostics([...(this.pullDiagnostics.get(uri) ?? []), ...diagnostics])
+        this.pullDiagnostics.set(uri, merged)
         results.push(...diagnostics)
         handled = true
       } catch (error) {

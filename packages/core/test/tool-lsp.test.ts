@@ -239,6 +239,33 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("write reports cached diagnostics from other project files", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const other = path.join(tmp.path, "other.fake")
+      return Effect.promise(() => fs.writeFile(other, "x")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--severity=1", "--message=shared problem"))
+              const otherFile = yield* Effect.promise(() => fs.realpath(other))
+              yield* lsp.diagnostics({ file: otherFile })
+              const settled = yield* executeTool(
+                registry,
+                call("write", { path: "main.fake", content: "bad" }, "call-write-other"),
+              )
+              expect(settled.status).toBe("completed")
+              if (settled.status !== "completed") return
+              expect(settled.output).toContain("LSP errors detected in this file, please fix:")
+              expect(settled.output).toContain("LSP errors detected in other files:")
+              expect(settled.output).toContain(`<diagnostics file="${otherFile}">`)
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("edit returns diagnostics for the committed formatted text", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()

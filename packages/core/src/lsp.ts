@@ -37,6 +37,8 @@ export interface Interface extends State.Transformable<Editor> {
   readonly onChange: (listener: () => void) => Effect.Effect<() => void>
   readonly status: () => readonly Schema.Status[]
   readonly diagnostics: (input: Schema.DiagnosticsInput) => Effect.Effect<readonly Schema.Diagnostic[], Schema.Error>
+  /** Cached diagnostics across live language servers, keyed by absolute file path. */
+  readonly diagnosticsAll: () => Readonly<Record<string, readonly Schema.Diagnostic[]>>
   readonly definition: (input: Schema.PositionInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly references: (input: Schema.ReferencesInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly hover: (input: Schema.PositionInput) => Effect.Effect<Schema.Hover | null, Schema.Error>
@@ -569,6 +571,30 @@ const layer = Layer.effect(
       return yield* callHierarchy(input, "outgoing")
     })
 
+    const diagnosticsAll = () => {
+      const merged = new Map<string, Schema.Diagnostic[]>()
+      for (const entry of clients.values()) {
+        if (!entry.client.usable) continue
+        for (const [file, diagnostics] of entry.client.cachedDiagnostics()) {
+          const existing = merged.get(file) ?? []
+          existing.push(...(diagnostics as Schema.Diagnostic[]))
+          merged.set(file, existing)
+        }
+      }
+      const result: Record<string, readonly Schema.Diagnostic[]> = {}
+      for (const [file, diagnostics] of merged) {
+        const seen = new Set<string>()
+        const unique = diagnostics.filter((item) => {
+          const key = JSON.stringify(item)
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        if (unique.length > 0) result[file] = unique
+      }
+      return result
+    }
+
     const status = () => {
       const running = [...clients.values()].filter((entry) => entry.client.running)
       return state.get().servers.map((server) => ({
@@ -610,6 +636,7 @@ const layer = Layer.effect(
         }),
       status,
       diagnostics,
+      diagnosticsAll,
       definition,
       references,
       hover,
