@@ -402,6 +402,12 @@ import type {
   ExperimentalUsageLimitsOutput,
   ExperimentalFlagGetInput,
   ExperimentalFlagGetOutput,
+  ExperimentalLspStatusInput,
+  ExperimentalLspStatusOutput,
+  ExperimentalLspDiagnosticsInput,
+  ExperimentalLspDiagnosticsOutput,
+  ExperimentalLspWorkspaceSymbolInput,
+  ExperimentalLspWorkspaceSymbolOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -2448,6 +2454,44 @@ export function make(options: ClientOptions) {
               query: { location: input?.["location"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+      },
+      lsp: {
+        status: (input?: ExperimentalLspStatusInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalLspStatusOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/lsp/status`,
+              query: { location: input?.["location"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        diagnostics: (input: ExperimentalLspDiagnosticsInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalLspDiagnosticsOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/lsp/diagnostics`,
+              query: { location: input["location"], file: input["file"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        workspaceSymbol: (input: ExperimentalLspWorkspaceSymbolInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalLspWorkspaceSymbolOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/lsp/workspace-symbol`,
+              query: { location: input["location"], query: input["query"], file: input["file"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 503],
               empty: false,
             },
             requestOptions,

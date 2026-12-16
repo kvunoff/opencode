@@ -106,7 +106,10 @@ const layer = Layer.effect(
     })
     const clients = new Map<string, { client: Client; server: Schema.Server }>()
     const retired = new Set<Client>()
-    const broken = new Map<string, { readonly until: number; readonly error: Schema.Error }>()
+    const broken = new Map<
+      string,
+      { readonly until: number; readonly error: Schema.Error; readonly name: string; readonly root: string }
+    >()
     const listeners = new Set<() => void>()
     let lastServers = ""
     const changed = () => {
@@ -332,6 +335,8 @@ const layer = Layer.effect(
                 server: target.server.name,
                 file: target.file,
               }),
+              name: target.server.name,
+              root: target.root,
             })
             return undefined
           }
@@ -347,6 +352,8 @@ const layer = Layer.effect(
               server: target.server.name,
               file: target.file,
             }),
+            name: target.server.name,
+            root: target.root,
           })
           return undefined
         }
@@ -373,6 +380,8 @@ const layer = Layer.effect(
                 server: target.server.name,
                 file: target.file,
               }),
+              name: target.server.name,
+              root: target.root,
             })
           },
         })
@@ -434,8 +443,8 @@ const layer = Layer.effect(
 
     const diagnostics = Effect.fn("LSP.diagnostics")(function* (input: Schema.DiagnosticsInput) {
       const list = yield* targets(input.file, { text: input.text })
-      const results = yield* runAll(list, (client) =>
-        client.check(input.file, { text: input.text, timeoutMs: input.timeoutMs, mode: input.mode }),
+      const results = yield* runAll(list, (client, target) =>
+        client.check(target.file, { text: input.text, timeoutMs: input.timeoutMs, mode: input.mode }),
       )
       if (results.successes.length === 0) {
         const failure = results.failures[0]
@@ -615,13 +624,33 @@ const layer = Layer.effect(
     }
 
     const status = () => {
-      const running = [...clients.values()].filter((entry) => entry.client.running)
-      return state.get().servers.map((server) => ({
-        name: server.name,
-        running: running.filter(
-          (entry) => entry.server.name === server.name && entry.server.command.join("\0") === server.command.join("\0"),
-        ).length,
-      }))
+      const now = Date.now()
+      const relative = (root: string) => paths.relative(location.directory, root) || "."
+      return state.get().servers.map((server) => {
+        const entries = [...clients.values()].filter(
+          (entry) =>
+            entry.server.name === server.name &&
+            entry.server.command.join("\0") === server.command.join("\0") &&
+            entry.client.usable,
+        )
+        const running = entries.filter((entry) => entry.client.running)
+        const roots = new Map<string, { readonly root: string; readonly state: "connected" | "error" }>()
+        for (const entry of running) {
+          const root = relative(entry.client.root)
+          roots.set(root, { root, state: "connected" })
+        }
+        for (const entry of broken.values()) {
+          if (entry.until <= now || entry.name !== server.name) continue
+          if (entry.error.server !== server.name) continue
+          const root = relative(entry.root)
+          roots.set(root, { root, state: "error" })
+        }
+        return {
+          name: server.name,
+          running: running.length,
+          ...(roots.size > 0 ? { roots: [...roots.values()] } : {}),
+        }
+      })
     }
 
     return Service.of({

@@ -2473,6 +2473,44 @@ declare module "opencode:plugin" {
     path: string
   }
 
+  export type LSPDiagnostic = {
+    range: LSPRange
+    severity?: number | "Infinity" | "-Infinity" | "NaN"
+    code?: string | number | "Infinity" | "-Infinity" | "NaN"
+    source?: string
+    message: string
+  }
+
+  export type LSPPosition = {
+    line: number | "Infinity" | "-Infinity" | "NaN"
+    character: number | "Infinity" | "-Infinity" | "NaN"
+  }
+
+  export type LSPRange = {
+    start: LSPPosition
+    end: LSPPosition
+  }
+
+  export type LSPStatus = {
+    name: string
+    running: number | "Infinity" | "-Infinity" | "NaN"
+    roots?: LSPStatusRoot[]
+  }
+
+  export type LSPStatusRoot = {
+    root: string
+    state: "connected" | "error"
+  }
+
+  export type LSPSymbol = {
+    name: string
+    kind: number | "Infinity" | "-Infinity" | "NaN"
+    location: {
+      uri: string
+      range: LSPRange
+    }
+  }
+
   export type LocationPublicInfo = {
     directory: AbsolutePath
     project: {
@@ -5224,6 +5262,29 @@ declare module "opencode:plugin" {
       }
       location: {
         scratch: (input?: {}) => Promise<LocationPublicRef>
+      }
+      lsp: {
+        diagnostics: (input: {
+          location?: { directory?: string }
+          file: string
+        }) => Promise<{
+          location: LocationPublicRef
+          data: LSPDiagnostic[]
+        }>
+        status: (input?: {
+          location?: { directory?: string }
+        }) => Promise<{
+          location: LocationPublicRef
+          data: LSPStatus[]
+        }>
+        workspaceSymbol: (input: {
+          location?: { directory?: string }
+          query: string
+          file?: string
+        }) => Promise<{
+          location: LocationPublicRef
+          data: LSPSymbol[]
+        }>
       }
       machine: {
         add: (input: {

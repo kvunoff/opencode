@@ -2556,6 +2556,42 @@ pub fn experimental_flag_get(input: &ExperimentalFlagGetInput) -> Call<Experimen
     call
 }
 
+/// `GET /api/experimental/lsp/status` (`status`)
+pub fn experimental_lsp_status(input: &ExperimentalLspStatusInput) -> Call<ExperimentalLspStatusOutput> {
+    let mut call = Call::new("GET", "/api/experimental/lsp/status".to_owned(), Reply::Json, 200, &[400, 401, 404]);
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call
+}
+
+/// `GET /api/experimental/lsp/diagnostics` (`diagnostics`)
+pub fn experimental_lsp_diagnostics(input: &ExperimentalLspDiagnosticsInput) -> Call<ExperimentalLspDiagnosticsOutput> {
+    let mut call =
+        Call::new("GET", "/api/experimental/lsp/diagnostics".to_owned(), Reply::Json, 200, &[400, 401, 404, 503]);
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call.query("file", &input.file);
+    call
+}
+
+/// `GET /api/experimental/lsp/workspace-symbol` (`workspaceSymbol`)
+pub fn experimental_lsp_workspace_symbol(
+    input: &ExperimentalLspWorkspaceSymbolInput,
+) -> Call<ExperimentalLspWorkspaceSymbolOutput> {
+    let mut call =
+        Call::new("GET", "/api/experimental/lsp/workspace-symbol".to_owned(), Reply::Json, 200, &[400, 401, 404, 503]);
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call.query("query", &input.query);
+    if let Some(value) = &input.file {
+        call.query("file", value);
+    }
+    call
+}
+
 /// `GET /api/config` (`get`)
 pub fn config_get(input: &ConfigGetInput) -> Call<ConfigGetOutput> {
     let mut call = Call::new("GET", "/api/config".to_owned(), Reply::Json, 200, &[400, 401, 404]);
@@ -3871,6 +3907,24 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         })()),
         "experimental.flag.get" => Some((|| {
             Ok(experimental_flag_get(&ExperimentalFlagGetInput { location: field(input, "location")? }).cast())
+        })()),
+        "experimental.lsp.status" => Some((|| {
+            Ok(experimental_lsp_status(&ExperimentalLspStatusInput { location: field(input, "location")? }).cast())
+        })()),
+        "experimental.lsp.diagnostics" => Some((|| {
+            Ok(experimental_lsp_diagnostics(&ExperimentalLspDiagnosticsInput {
+                location: field(input, "location")?,
+                file: field(input, "file")?,
+            })
+            .cast())
+        })()),
+        "experimental.lsp.workspaceSymbol" => Some((|| {
+            Ok(experimental_lsp_workspace_symbol(&ExperimentalLspWorkspaceSymbolInput {
+                location: field(input, "location")?,
+                query: field(input, "query")?,
+                file: field(input, "file")?,
+            })
+            .cast())
         })()),
         "config.get" => Some((|| Ok(config_get(&ConfigGetInput { location: field(input, "location")? }).cast()))()),
         "config.shells" => Some((|| Ok(config_shells().cast()))()),

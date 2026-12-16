@@ -525,6 +525,15 @@ export type WebSearchResult = { url: string; title?: string; content?: string; t
 
 export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: number }
 
+export type LSPStatusRoot = { root: string; state: "connected" | "error" }
+
+export type LSPPosition = {
+  line: number | "Infinity" | "-Infinity" | "NaN"
+  character: number | "Infinity" | "-Infinity" | "NaN"
+}
+
+export type LSPPosition1 = { line: number; character: number }
+
 export type ConfigModelShort = string
 
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
@@ -1358,6 +1367,16 @@ export type VcsInfo = { provider?: string; branch: VcsBranch }
 export type WebSearchProvider = { id: WebSearchID; name: string }
 
 export type UsageLimitsGo = { rolling: UsageLimitsMeter; weekly: UsageLimitsMeter; monthly: UsageLimitsMeter }
+
+export type LSPStatus = {
+  name: string
+  running: number | "Infinity" | "-Infinity" | "NaN"
+  roots?: Array<LSPStatusRoot>
+}
+
+export type LSPRange = { start: LSPPosition; end: LSPPosition }
+
+export type LSPRange1 = { start: LSPPosition1; end: LSPPosition1 }
 
 export type ConfigModelCapabilities = {
   tools?: boolean
@@ -2820,6 +2839,16 @@ export type PushDevice = {
   sessions: { [x: string]: PushBell }
   time: { created: number; updated: number }
 }
+
+export type LSPDiagnostic = {
+  range: LSPRange
+  severity?: number | "Infinity" | "-Infinity" | "NaN"
+  code?: string | number | "Infinity" | "-Infinity" | "NaN"
+  source?: string
+  message: string
+}
+
+export type LSPSymbol = { name: string; kind: number; location: { uri: string; range: LSPRange1 } }
 
 export type SessionInboxMove = {
   id: SessionMessageID
@@ -5932,6 +5961,25 @@ export type ExperimentalUsageLimitsOutput = { location: LocationPublicRef; data:
 export type ExperimentalFlagGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type ExperimentalFlagGetOutput = { location: LocationPublicRef; data: { [x: string]: boolean } }
+
+export type ExperimentalLspStatusInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
+
+export type ExperimentalLspStatusOutput = { location: LocationPublicRef; data: Array<LSPStatus> }
+
+export type ExperimentalLspDiagnosticsInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly file: string
+}
+
+export type ExperimentalLspDiagnosticsOutput = { location: LocationPublicRef; data: Array<LSPDiagnostic> }
+
+export type ExperimentalLspWorkspaceSymbolInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly query: string
+  readonly file?: string | undefined
+}
+
+export type ExperimentalLspWorkspaceSymbolOutput = { location: LocationPublicRef; data: Array<LSPSymbol> }
 
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

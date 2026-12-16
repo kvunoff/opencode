@@ -71,6 +71,11 @@ const Handlers = Runtime.handlers(Commands, {
     config: () => import("./commands/handlers/debug/config"),
     "heap-dump": () => import("./commands/handlers/debug/heap-dump"),
     paths: () => import("./commands/handlers/debug/paths"),
+    lsp: {
+      status: () => import("./commands/handlers/debug/lsp/status"),
+      diagnostics: () => import("./commands/handlers/debug/lsp/diagnostics"),
+      symbols: () => import("./commands/handlers/debug/lsp/symbols"),
+    },
   },
   mcp: {
     list: () => import("./commands/handlers/mcp/list"),

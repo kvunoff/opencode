@@ -208,6 +208,9 @@
 "websearch.query":{"location":{"directory":"s3"},"query":"s0","providerID":"s0"},
 "experimental.usage.limits":{"location":{"directory":"s3"}},
 "experimental.flag.get":{"location":{"directory":"s3"}},
+"experimental.lsp.status":{"location":{"directory":"s3"}},
+"experimental.lsp.diagnostics":{"location":{"directory":"s3"},"file":"s0"},
+"experimental.lsp.workspaceSymbol":{"location":{"directory":"s3"},"query":"s0","file":"s1"},
 "config.get":{"location":{"directory":"s3"}},
 "config.shells":{},
 "experimental.config.update":{"shell":"s1","agents":{"key":{"model":"s3"}},"experimental":{"mcp_apps":true,"env_secrets":true}}

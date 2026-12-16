@@ -398,6 +398,12 @@ import type {
   ExperimentalUsageLimitsOutput,
   ExperimentalFlagGetInput,
   ExperimentalFlagGetOutput,
+  ExperimentalLspStatusInput,
+  ExperimentalLspStatusOutput,
+  ExperimentalLspDiagnosticsInput,
+  ExperimentalLspDiagnosticsOutput,
+  ExperimentalLspWorkspaceSymbolInput,
+  ExperimentalLspWorkspaceSymbolOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -2518,6 +2524,32 @@ const EndpointExperimentalFlagGet = (raw: RawClient["server.flag"]) => (input?: 
 
 const adaptGroupExperimentalFlag = (raw: RawClient["server.flag"]) => ({ get: EndpointExperimentalFlagGet(raw) })
 
+const EndpointExperimentalLspStatus = (raw: RawClient["server.lsp"]) => (input?: ExperimentalLspStatusInput) =>
+  preserveEffect<ExperimentalLspStatusOutput>()(
+    raw["experimental.lsp.status"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalLspDiagnostics = (raw: RawClient["server.lsp"]) => (input: ExperimentalLspDiagnosticsInput) =>
+  preserveEffect<ExperimentalLspDiagnosticsOutput>()(
+    raw["experimental.lsp.diagnostics"]({ query: { location: input["location"], file: input["file"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
+  )
+
+const EndpointExperimentalLspWorkspaceSymbol =
+  (raw: RawClient["server.lsp"]) => (input: ExperimentalLspWorkspaceSymbolInput) =>
+    preserveEffect<ExperimentalLspWorkspaceSymbolOutput>()(
+      raw["experimental.lsp.workspaceSymbol"]({
+        query: { location: input["location"], query: input["query"], file: input["file"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
+const adaptGroupExperimentalLsp = (raw: RawClient["server.lsp"]) => ({
+  status: EndpointExperimentalLspStatus(raw),
+  diagnostics: EndpointExperimentalLspDiagnostics(raw),
+  workspaceSymbol: EndpointExperimentalLspWorkspaceSymbol(raw),
+})
+
 const EndpointConfigGet = (raw: RawClient["server.config"]) => (input?: ConfigGetInput) =>
   preserveEffect<ConfigGetOutput>()(
     raw["config.get"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
@@ -2560,6 +2592,7 @@ const adaptClient = (raw: RawClient) => {
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
       flag: adaptGroupExperimentalFlag(raw["server.flag"]),
+      lsp: adaptGroupExperimentalLsp(raw["server.lsp"]),
       config: adaptGroupExperimentalConfig(raw["server.config"]),
     },
     message: adaptGroupMessage(raw["server.message"]),

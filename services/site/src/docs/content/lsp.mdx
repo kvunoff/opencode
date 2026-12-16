@@ -139,3 +139,27 @@ Plugins can consume and configure the runtime through `ctx.lsp`, including
 `status`, `diagnostics`, `definition`, `references`, `hover`, `request`,
 `transform`, and `reload`. See the [plugin server API](/build/plugins/server)
 for the complete plugin contract.
+
+## Inspect servers
+
+Inspect the current location from the CLI:
+
+```sh
+opencode debug lsp status
+opencode debug lsp diagnostics src/app.ts
+opencode debug lsp symbols renderPanel --file src/app.ts
+```
+
+The same data is available from the location's experimental HTTP routes, which
+require the `location[directory]` query for a specific project:
+
+```text
+GET /api/experimental/lsp/status
+GET /api/experimental/lsp/diagnostics?file=src/app.ts
+GET /api/experimental/lsp/workspace-symbol?query=renderPanel&file=src/app.ts
+```
+
+These routes are experimental and may change without compatibility guarantees.
+The status response lists configured servers with running roots and roots whose
+initialization failed. The diagnostics route maps an unavailable server to
+HTTP 503 instead of reporting an empty diagnostic list.

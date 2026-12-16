@@ -208,6 +208,9 @@
 "websearch.query":{"method":"POST","path":"/api/websearch","fields":[["location","query",true,"{ directory: string? }?"],["query","payload",false,null],["providerID","payload",true,null]],"body":"object","reply":"json"},
 "experimental.usage.limits":{"method":"GET","path":"/api/experimental/usage/limits","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "experimental.flag.get":{"method":"GET","path":"/api/experimental/flag","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
+"experimental.lsp.status":{"method":"GET","path":"/api/experimental/lsp/status","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
+"experimental.lsp.diagnostics":{"method":"GET","path":"/api/experimental/lsp/diagnostics","fields":[["location","query",true,"{ directory: string? }?"],["file","query",false,"string"]],"body":null,"reply":"json"},
+"experimental.lsp.workspaceSymbol":{"method":"GET","path":"/api/experimental/lsp/workspace-symbol","fields":[["location","query",true,"{ directory: string? }?"],["query","query",false,"string"],["file","query",true,"string?"]],"body":null,"reply":"json"},
 "config.get":{"method":"GET","path":"/api/config","fields":[["location","query",true,"{ directory: string? }?"]],"body":null,"reply":"json"},
 "config.shells":{"method":"GET","path":"/api/config/shell","fields":[],"body":null,"reply":"json"},
 "experimental.config.update":{"method":"PATCH","path":"/api/experimental/config","fields":[["shell","payload",true,null],["agents","payload",true,null],["experimental","payload",true,null]],"body":"object","reply":"empty"}

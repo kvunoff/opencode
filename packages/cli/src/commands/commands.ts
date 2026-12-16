@@ -152,6 +152,32 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       commands: [
         Spec.make("agents", { description: "List all agents", globalFlags: ServerFlags }),
         Spec.make("config", { description: "List configuration sources", globalFlags: ServerFlags }),
+        Spec.make("lsp", {
+          description: "Inspect language servers",
+          globalFlags: ServerFlags,
+          commands: [
+            Spec.make("status", { description: "Show LSP server status" }),
+            Spec.make("diagnostics", {
+              description: "Get diagnostics for a file",
+              params: {
+                file: Argument.String("file").pipe(
+                  Argument.withDescription("Absolute path or path relative to the current directory"),
+                ),
+              },
+            }),
+            Spec.make("symbols", {
+              description: "Search workspace symbols",
+              params: {
+                query: Argument.String("query").pipe(Argument.withDescription("Symbol query")),
+                file: Flag.String("file").pipe(
+                  Flag.withAlias("f"),
+                  Flag.withDescription("File used to select and start the language server"),
+                  Flag.optional,
+                ),
+              },
+            }),
+          ],
+        }),
         Spec.make("heap-dump", {
           description: "Write a heap snapshot of the running server and print its path",
           globalFlags: [Server],

@@ -289,6 +289,9 @@ impl Client {
     endpoint!(" `POST /api/websearch` (`query`)", websearch_query, websearch_query_call, json, WebsearchQueryOutput, input: WebsearchQueryInput);
     endpoint!(" `GET /api/experimental/usage/limits` (`limits`)", experimental_usage_limits, experimental_usage_limits_call, json, ExperimentalUsageLimitsOutput, input: ExperimentalUsageLimitsInput);
     endpoint!(" `GET /api/experimental/flag` (`get`)", experimental_flag_get, experimental_flag_get_call, json, ExperimentalFlagGetOutput, input: ExperimentalFlagGetInput);
+    endpoint!(" `GET /api/experimental/lsp/status` (`status`)", experimental_lsp_status, experimental_lsp_status_call, json, ExperimentalLspStatusOutput, input: ExperimentalLspStatusInput);
+    endpoint!(" `GET /api/experimental/lsp/diagnostics` (`diagnostics`)", experimental_lsp_diagnostics, experimental_lsp_diagnostics_call, json, ExperimentalLspDiagnosticsOutput, input: ExperimentalLspDiagnosticsInput);
+    endpoint!(" `GET /api/experimental/lsp/workspace-symbol` (`workspaceSymbol`)", experimental_lsp_workspace_symbol, experimental_lsp_workspace_symbol_call, json, ExperimentalLspWorkspaceSymbolOutput, input: ExperimentalLspWorkspaceSymbolInput);
     endpoint!(" `GET /api/config` (`get`)", config_get, config_get_call, json, ConfigGetOutput, input: ConfigGetInput);
     endpoint!(" `GET /api/config/shell` (`shells`)", config_shells, config_shells_call, json, ConfigShellsOutput);
     endpoint!(" `PATCH /api/experimental/config` (`update`)", experimental_config_update, experimental_config_update_call, empty, (), input: ExperimentalConfigUpdateInput);

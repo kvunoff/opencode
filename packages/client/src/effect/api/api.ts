@@ -50,6 +50,7 @@ import type { Worktree } from "@opencode/schema/worktree"
 import type { Vcs } from "@opencode/schema/vcs"
 import type { WebSearch } from "@opencode/schema/websearch"
 import type { UsageLimits } from "@opencode/schema/usage-limits"
+import type { Lsp } from "@opencode/schema/lsp"
 import type { Config } from "@opencode/schema/config"
 
 export type ServerInfoOutput = {
@@ -3353,6 +3354,46 @@ export interface ExperimentalFlagApi<E = never> {
   readonly get: ExperimentalFlagGetOperation<E>
 }
 
+export type ExperimentalLspStatusInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
+export type ExperimentalLspStatusOutput = {
+  readonly location: Location.PublicRef
+  readonly data: ReadonlyArray<Lsp.Status>
+}
+export type ExperimentalLspStatusOperation<E = never> = (
+  input?: ExperimentalLspStatusInput,
+) => Effect.Effect<ExperimentalLspStatusOutput, E>
+
+export type ExperimentalLspDiagnosticsInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly file: string
+}
+export type ExperimentalLspDiagnosticsOutput = {
+  readonly location: Location.PublicRef
+  readonly data: ReadonlyArray<Lsp.Diagnostic>
+}
+export type ExperimentalLspDiagnosticsOperation<E = never> = (
+  input: ExperimentalLspDiagnosticsInput,
+) => Effect.Effect<ExperimentalLspDiagnosticsOutput, E>
+
+export type ExperimentalLspWorkspaceSymbolInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly query: string
+  readonly file?: string | undefined
+}
+export type ExperimentalLspWorkspaceSymbolOutput = {
+  readonly location: Location.PublicRef
+  readonly data: ReadonlyArray<Lsp.Symbol>
+}
+export type ExperimentalLspWorkspaceSymbolOperation<E = never> = (
+  input: ExperimentalLspWorkspaceSymbolInput,
+) => Effect.Effect<ExperimentalLspWorkspaceSymbolOutput, E>
+
+export interface ExperimentalLspApi<E = never> {
+  readonly status: ExperimentalLspStatusOperation<E>
+  readonly diagnostics: ExperimentalLspDiagnosticsOperation<E>
+  readonly workspaceSymbol: ExperimentalLspWorkspaceSymbolOperation<E>
+}
+
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 export type ConfigGetOutput = ReadonlyArray<Config.Entry>
 export type ConfigGetOperation<E = never> = (input?: ConfigGetInput) => Effect.Effect<ConfigGetOutput, E>
@@ -3635,6 +3676,7 @@ export interface AppApi<E = never> {
     readonly migration: ExperimentalMigrationApi<E>
     readonly usage: ExperimentalUsageApi<E>
     readonly flag: ExperimentalFlagApi<E>
+    readonly lsp: ExperimentalLspApi<E>
     readonly config: ExperimentalConfigApi<E>
   }
   readonly message: MessageApi<E>

@@ -13948,6 +13948,131 @@ pub struct ExperimentalFlagGetOutput {
     pub data: IndexMap<String, bool>,
 }
 
+/// Input of `Client::experimental_lsp_status`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalLspStatusInput {
+    pub location: Option<LocationQueryInput>,
+}
+
+literal_enum! {
+LSPStatusRootState {
+    Connected => "connected",
+    Error => "error",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPStatusRoot {
+    pub root: String,
+    pub state: LSPStatusRootState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPStatus {
+    pub name: String,
+    pub running: SessionMessageShellExit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<LSPStatusRoot>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalLspStatusOutput {
+    pub location: LocationPublicRef,
+    pub data: Vec<LSPStatus>,
+}
+
+/// Input of `Client::experimental_lsp_diagnostics`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalLspDiagnosticsInput {
+    pub location: Option<LocationQueryInput>,
+    pub file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPPosition {
+    pub line: SessionMessageShellExit,
+    pub character: SessionMessageShellExit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPRange {
+    pub start: LSPPosition,
+    pub end: LSPPosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum LSPDiagnosticCode {
+    String(String),
+    Number(#[serde(serialize_with = "crate::ser::number")] f64),
+    /// A shape this client does not know, kept as it arrived.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for LSPDiagnosticCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::de::union(deserializer, Self::from_raw)
+    }
+}
+
+impl LSPDiagnosticCode {
+    fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::String(member));
+        }
+        if let Ok(member) = raw.decode() {
+            return Ok(Self::Number(member));
+        }
+        raw.unknown().map(Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPDiagnostic {
+    pub range: LSPRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<SessionMessageShellExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<LSPDiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalLspDiagnosticsOutput {
+    pub location: LocationPublicRef,
+    pub data: Vec<LSPDiagnostic>,
+}
+
+/// Input of `Client::experimental_lsp_workspace_symbol`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalLspWorkspaceSymbolInput {
+    pub location: Option<LocationQueryInput>,
+    pub query: String,
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPSymbolLocation {
+    pub uri: String,
+    pub range: LSPRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LSPSymbol {
+    pub name: String,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub kind: f64,
+    pub location: LSPSymbolLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalLspWorkspaceSymbolOutput {
+    pub location: LocationPublicRef,
+    pub data: Vec<LSPSymbol>,
+}
+
 /// Input of `Client::config_get`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConfigGetInput {

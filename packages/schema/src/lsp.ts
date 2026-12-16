@@ -54,11 +54,28 @@ export const Hover = Schema.Struct({
 }).annotate({ identifier: "LSP.Hover" })
 export interface Hover extends Schema.Schema.Type<typeof Hover> {}
 
+export const StatusRoot = Schema.Struct({
+  root: Schema.String,
+  state: Schema.Literals(["connected", "error"]),
+}).annotate({ identifier: "LSP.StatusRoot" })
+export interface StatusRoot extends Schema.Schema.Type<typeof StatusRoot> {}
+
 export const Status = Schema.Struct({
   name: Schema.String,
   running: Schema.Number,
+  roots: Schema.Array(StatusRoot).pipe(optional),
 }).annotate({ identifier: "LSP.Status" })
 export interface Status extends Schema.Schema.Type<typeof Status> {}
+
+export const Symbol = Schema.Struct({
+  name: Schema.String,
+  kind: Schema.Number,
+  location: Schema.Struct({
+    uri: Schema.String,
+    range: Range,
+  }),
+}).annotate({ identifier: "LSP.Symbol" })
+export interface Symbol extends Schema.Schema.Type<typeof Symbol> {}
 
 export const DiagnosticsInput = Schema.Struct({
   file: Schema.String,

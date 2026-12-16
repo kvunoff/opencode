@@ -27,6 +27,7 @@ import { InstructionEntry } from "@opencode/schema/instruction-entry"
 import { Integration } from "@opencode/schema/integration"
 import { Job } from "@opencode/schema/job"
 import { Location } from "@opencode/schema/location"
+import { Lsp } from "@opencode/schema/lsp"
 import { Mcp } from "@opencode/schema/mcp"
 import { Model } from "@opencode/schema/model"
 import { Money } from "@opencode/schema/money"
@@ -90,6 +91,7 @@ const effectTypeReferences = [
   ...namespaceTypes("InstructionEntry", "@opencode/schema/instruction-entry", InstructionEntry),
   ...namespaceTypes("Integration", "@opencode/schema/integration", Integration),
   ...namespaceTypes("Job", "@opencode/schema/job", Job),
+  ...namespaceTypes("Lsp", "@opencode/schema/lsp", Lsp),
   typeReference("Location.PublicRef", "@opencode/schema/location", Location.PublicRef),
   typeReference("Location.PublicInfo", "@opencode/schema/location", Location.PublicInfo),
   ...namespaceTypes("Mcp", "@opencode/schema/mcp", Mcp),
