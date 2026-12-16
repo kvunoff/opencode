@@ -14,6 +14,7 @@ import type {
   JobInfo,
   LocationRef,
   LocationGetOutput,
+  LSPStatus,
   McpResource,
   McpServer,
   ModelInfo,
@@ -112,6 +113,7 @@ type LocationData = {
   command?: CommandInfo[]
   config?: ConfigEntry[]
   integration?: IntegrationInfo[]
+  lspStatus?: LSPStatus[]
   mcpServer?: McpServer[]
   mcpResource?: McpResource[]
   model?: ModelInfo[]
@@ -1534,6 +1536,21 @@ export function createData(config: CreateDataInput) {
         return
     }
 
+    if (event.type === "lsp.updated") {
+      const refresh = (location: LocationRef) => {
+        const active = hasLocation("lspStatus", location)
+        result.location.lsp.status.invalidate(location)
+        if (active) settle(`lsp.status:${locationKey(location)}`, () => result.location.lsp.status.sync(location))
+      }
+      if (event.location) refresh(event.location)
+      else
+        Object.keys(store.location).forEach((key) => {
+          const ref = JSON.parse(key) as [string, string | null]
+          refresh({ directory: ref[0], workspaceID: ref[1] ?? undefined })
+        })
+      return
+    }
+
     if (event.type === "credential.updated" || event.type === "credential.switched") {
       Object.keys(store.location).forEach((key) => {
         const ref = JSON.parse(key) as [string, string | null]
@@ -2522,6 +2539,7 @@ export function createData(config: CreateDataInput) {
           result.location.agent.sync(location),
           result.location.command.sync(location),
           result.location.integration.sync(location),
+          result.location.lsp.status.sync(location),
           result.location.mcp.server.sync(location),
           result.location.mcp.resource.sync(location),
           result.location.model.sync(location),
@@ -2540,6 +2558,7 @@ export function createData(config: CreateDataInput) {
         result.location.command.invalidate(location)
         result.location.config.invalidate(location)
         result.location.integration.invalidate(location)
+        result.location.lsp.status.invalidate(location)
         result.location.mcp.server.invalidate(location)
         result.location.mcp.resource.invalidate(location)
         result.location.model.invalidate(location)
@@ -2563,6 +2582,9 @@ export function createData(config: CreateDataInput) {
         data: await api().config.get({ location }),
       })),
       integration: locationResource("integration", (location) => api().integration.list({ location })),
+      lsp: {
+        status: locationResource("lspStatus", (location) => api().experimental.lsp.status({ location })),
+      },
       mcp: {
         server: locationResource("mcpServer", (location) => api().mcp.list({ location })),
         resource: locationResource("mcpResource", async (location) => {

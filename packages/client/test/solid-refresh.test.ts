@@ -222,6 +222,54 @@ test("a burst of mcp.status.changed events refetches the server list once it set
   }
 })
 
+test("syncs LSP status with the location and refreshes it once lsp.updated settles", async () => {
+  const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
+  const requests: string[] = []
+  const location = { directory: "/project" }
+  let status = { name: "typescript", running: 0 }
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init)
+      const url = new URL(request.url)
+      requests.push(url.pathname)
+      if (url.pathname === "/api/experimental/lsp/status") return Response.json({ location, data: [status] })
+      return Response.json({ location, data: [] })
+    },
+  })
+  const setup = createRoot((dispose) => ({
+    data: createData({
+      api: () => api,
+      directory: location.directory,
+      event: {
+        on: () => () => {},
+        listen(handler) {
+          listeners.add(handler)
+          return () => listeners.delete(handler)
+        },
+      },
+    }),
+    dispose,
+  }))
+  try {
+    await setup.data.location.lsp.status.sync(location)
+    expect(setup.data.location.lsp.status.list(location)).toEqual([{ name: "typescript", running: 0 }])
+    expect(requests.filter((path) => path === "/api/experimental/lsp/status")).toHaveLength(1)
+
+    status = { name: "typescript", running: 1 }
+    jest.useFakeTimers()
+    const event: OpenCodeEvent = { id: "evt_lsp", created: 1, type: "lsp.updated", data: {} }
+    listeners.forEach((listener) => listener({ name: event.type, details: event }))
+    expect(requests.filter((path) => path === "/api/experimental/lsp/status")).toHaveLength(1)
+    jest.advanceTimersByTime(settleMs)
+    await until(() => setup.data.location.lsp.status.list(location)?.[0]?.running === 1)
+    expect(requests.filter((path) => path === "/api/experimental/lsp/status")).toHaveLength(2)
+  } finally {
+    jest.useRealTimers()
+    setup.dispose()
+  }
+})
+
 test("invalidations that land before a queued reload starts are absorbed by it", async () => {
   const pending: Array<PromiseWithResolvers<Response>> = []
   const location = { directory: "/project" }

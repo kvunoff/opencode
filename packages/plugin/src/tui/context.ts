@@ -7,6 +7,7 @@ import type {
   IntegrationInfo,
   JobInfo,
   LocationRef,
+  LSPStatus,
   McpResource,
   McpServer,
   ModelInfo,
@@ -133,6 +134,9 @@ export interface Data {
     readonly agent: LocationCollection<AgentInfo>
     readonly command: LocationCollection<CommandInfo>
     readonly integration: LocationCollection<IntegrationInfo>
+    readonly lsp: {
+      readonly status: LocationCollection<LSPStatus>
+    }
     readonly mcp: {
       readonly server: LocationCollection<McpServer>
       readonly resource: LocationCollection<McpResource>
