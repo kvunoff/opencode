@@ -10,6 +10,7 @@ import { Location } from "./location.js"
 import { Client, type Session, type SpawnInput } from "./lsp/client.js"
 import { LANGUAGE_EXTENSIONS } from "./lsp/language.js"
 import { prepareOf, rootOf } from "./lsp/runtime-server.js"
+import { fileUriPath } from "./lsp/uri.js"
 import { State } from "./state.js"
 
 type Data = {
@@ -87,6 +88,41 @@ const clientKey = (server: Schema.Server, root: string) => `${server.name}\0${ro
 const MAX_WORKSPACE_SYMBOLS = 100
 const MAX_IMPLEMENTATION_LOCATIONS = 100
 
+function isPosition(value: unknown): value is Schema.Position {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const position = value as Record<string, unknown>
+  return (
+    typeof position.line === "number" &&
+    Number.isFinite(position.line) &&
+    typeof position.character === "number" &&
+    Number.isFinite(position.character)
+  )
+}
+
+function isRange(value: unknown): value is Schema.Range {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const range = value as Record<string, unknown>
+  return isPosition(range.start) && isPosition(range.end)
+}
+
+function isLocation(value: unknown): value is Schema.Location {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const location = value as Record<string, unknown>
+  return typeof location.uri === "string" && isRange(location.range)
+}
+
+function stableKey(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableKey(record[key])}`)
+      .join(",")}}`
+  }
+  return JSON.stringify(value) ?? "undefined"
+}
+
 function workspaceSymbols(value: unknown) {
   if (!Array.isArray(value)) return []
   return value.flatMap((entry) => {
@@ -95,14 +131,22 @@ function workspaceSymbols(value: unknown) {
     if (typeof item.name !== "string" || typeof item.kind !== "number" || !Number.isFinite(item.kind)) return []
     const location = item.location
     if (!location || typeof location !== "object" || Array.isArray(location)) return []
-    if (typeof (location as Record<string, unknown>).uri !== "string") return []
+    const record = location as Record<string, unknown>
+    if (typeof record.uri !== "string") return []
+    if (record.range !== undefined && !isRange(record.range)) return []
     return [{ item, name: item.name }]
   })
 }
 
 function workspaceSymbolKey(item: Record<string, unknown>) {
   const location = item.location as Record<string, unknown>
-  return JSON.stringify([item.name, item.kind, location.uri, location.range])
+  return stableKey([
+    item.name,
+    item.kind,
+    location.uri,
+    location.range ?? null,
+    item.containerName ?? null,
+  ])
 }
 
 function workspaceSymbolRank(name: string, query: string) {
@@ -118,7 +162,7 @@ function workspaceSymbolRank(name: string, query: string) {
 function uniqueValues<T>(items: readonly T[]): T[] {
   const seen = new Set<string>()
   return items.filter((item) => {
-    const key = JSON.stringify(item)
+    const key = stableKey(item)
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -329,16 +373,16 @@ const layer = Layer.effect(
     const resolve = (file: string, options?: { readonly text?: string }) =>
       Effect.gen(function* () {
         const resolved = paths.resolve(location.directory, file)
-        if (options?.text === undefined) {
-          if (!(yield* exists(resolved))) {
-            return yield* Effect.fail(new Schema.Error({ message: `File not found: ${file}`, file: resolved }))
-          }
-        }
         const boundary = location.project.directory
         if (!containsDirectory(boundary, resolved)) {
           return yield* Effect.fail(
             new Schema.Error({ message: `File is outside the workspace: ${file}`, file: resolved }),
           )
+        }
+        if (options?.text === undefined) {
+          if (!(yield* exists(resolved))) {
+            return yield* Effect.fail(new Schema.Error({ message: `File not found: ${file}`, file: resolved }))
+          }
         }
         const found = state.get().servers.filter((server) => matches(server, resolved))
         if (found.length === 0) {
@@ -612,8 +656,8 @@ const layer = Layer.effect(
     })
 
     const implementation = Effect.fn("LSP.implementation")(function* (input: Schema.PositionInput) {
-      const results = (yield* reference(input, "textDocument/implementation", (value) => value)) as readonly Schema.Location[]
-      return uniqueValues(results).slice(0, MAX_IMPLEMENTATION_LOCATIONS)
+      const results = yield* reference(input, "textDocument/implementation", (value) => value)
+      return uniqueValues(results.filter(isLocation)).slice(0, MAX_IMPLEMENTATION_LOCATIONS)
     })
 
     const hover = Effect.fn("LSP.hover")(function* (input: Schema.PositionInput) {
@@ -667,14 +711,8 @@ const layer = Layer.effect(
     })
 
     const workspaceFile = (uri: string) => {
-      if (!uri.startsWith("file://")) return undefined
-      let file: string
-      try {
-        file = decodeURIComponent(uri.slice("file://".length))
-      } catch {
-        return undefined
-      }
-      if (paths.sep === "\\" && /^\/[A-Za-z]:\//.test(file)) file = paths.normalize(file.slice(1))
+      const file = fileUriPath(uri, paths)
+      if (!file) return undefined
       const resolved = paths.resolve(location.directory, file)
       return containsDirectory(location.project.directory, resolved) ? resolved : undefined
     }

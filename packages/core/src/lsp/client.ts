@@ -1,5 +1,6 @@
 import type { PlatformPath } from "node:path"
 import { encodeFilePath } from "@opencode/util/path"
+import { fileUriPath } from "./uri.js"
 
 export interface Session {
   readonly write: (data: string) => void
@@ -541,19 +542,23 @@ export class Client {
   }
 
   private fileFromUri(uri: string) {
-    if (!uri.startsWith("file://")) return undefined
-    try {
-      const raw = decodeURIComponent(uri.slice("file://".length))
-      if (this.path.sep === "\\" && /^\/[A-Za-z]:\//.test(raw)) return this.path.normalize(raw.slice(1))
-      return this.path.normalize(raw)
-    } catch {
-      return undefined
-    }
+    return fileUriPath(uri, this.path)
   }
 
   private async positionFile(file: string, line: number, character: number, text?: string) {
     await this.initializeSession()
     await this.syncDocument(file, text)
+    const open = this.opened.get(this.uri(file))
+    if (open) {
+      const lines = open.text.split(/\r\n|\r|\n/)
+      if (line < 1 || line > lines.length) {
+        throw new Error(`Line ${line} is out of range for ${file} (1-${lines.length})`)
+      }
+      const length = lines[line - 1]?.length ?? 0
+      if (character < 1 || character > length + 1) {
+        throw new Error(`Character ${character} is out of range for ${file} line ${line} (1-${length + 1})`)
+      }
+    }
     return {
       textDocument: { uri: this.uri(file) },
       position: { line: line - 1, character: character - 1 },

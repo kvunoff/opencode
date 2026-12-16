@@ -5,6 +5,7 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { containsDirectory } from "@opencode/util/path"
 import { isRecord } from "@opencode/util/record"
 import { Effect, Schema } from "effect"
+import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
 import { Location } from "../../location.js"
 import { Lsp } from "../../lsp.js"
@@ -23,7 +24,11 @@ const toolFailure = (error: unknown) =>
     ? error
     : new ToolFailure({
         message: failureMessage(error),
-        ...(error instanceof Permission.BlockedError || error instanceof Permission.CorrectedError ? { error } : {}),
+        ...(error instanceof Permission.BlockedError ||
+        error instanceof Permission.CorrectedError ||
+        error instanceof Environment.Failed
+          ? { error }
+          : {}),
       })
 
 export const name = "lsp"

@@ -200,6 +200,71 @@ it.live("keeps every workspace symbol kind and deduplicates locations", () =>
   }),
 )
 
+it.live("rejects workspace symbols with non-local or escaped file URIs", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "symbols.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+    const validUri = pathToFileURL(path.join(location.directory, "valid.fake")).href
+    const localhostUri = `file://localhost${path.join(location.directory, "localhost.fake")}`
+    const symbols = [
+      { name: "valid", kind: 12, location: { uri: validUri, range } },
+      { name: "localhost", kind: 12, location: { uri: localhostUri, range } },
+      { name: "authority", kind: 12, location: { uri: `file://server${path.join(location.directory, "a.fake")}`, range } },
+      { name: "relative", kind: 12, location: { uri: "file:relative.fake", range } },
+      { name: "empty", kind: 12, location: { uri: "file://", range } },
+      { name: "scheme", kind: 12, location: { uri: "https://example.com/a.fake", range } },
+      { name: "escape", kind: 12, location: { uri: `file://${location.directory}/../outside.fake`, range } },
+      { name: "malformedRange", kind: 12, location: { uri: validUri, range: { start: { line: 0 } } } },
+    ]
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-symbol-uris",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), jsonFlag("workspace-symbols", symbols)],
+        extensions: [".fake"],
+      }),
+    )
+    const result = yield* service.workspaceSymbol({ query: "", file })
+    expect((result as Array<{ name: string }>).map((item) => item.name)).toEqual(["valid", "localhost"])
+  }),
+)
+
+it.live("distinguishes workspace symbols by container and stable range keys", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "symbols.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const uri = pathToFileURL(path.join(location.directory, "a.fake")).href
+    const start = { line: 0, character: 0 }
+    const end = { line: 0, character: 1 }
+    const symbols = [
+      { name: "Endpoint", kind: 10, location: { uri, range: { start, end } } },
+      { name: "Endpoint", kind: 10, location: { range: { end, start }, uri } },
+      { name: "Endpoint", kind: 10, containerName: "Other", location: { uri, range: { start, end } } },
+    ]
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-symbol-containers",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"), jsonFlag("workspace-symbols", symbols)],
+        extensions: [".fake"],
+      }),
+    )
+    const result = yield* service.workspaceSymbol({ query: "", file })
+    expect(
+      (result as Array<{ name: string; containerName?: string }>).map((item) => [
+        item.name,
+        item.containerName,
+      ]),
+    ).toEqual([
+      ["Endpoint", undefined],
+      ["Endpoint", "Other"],
+    ])
+  }),
+)
+
 it.live("ranks exact and prefix workspace symbols before fuzzy matches and caps the list", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
@@ -240,11 +305,16 @@ it.live("deduplicates and caps implementation locations", () =>
     const file = path.join(location.directory, "impl.fake")
     yield* Effect.promise(() => fs.writeFile(file, "x"))
     const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
-    const locations = Array.from({ length: 120 }, (_, index) => ({
-      uri: `file:///workspace/impl_${index}.fake`,
-      range,
-    }))
-    locations.push(locations[0]!)
+    const locations = [
+      null,
+      { uri: "file:///workspace/bad-range.fake", range: null },
+      { uri: 42, range },
+      ...Array.from({ length: 120 }, (_, index) => ({
+        uri: `file:///workspace/impl_${index}.fake`,
+        range,
+      })),
+    ]
+    locations.push(locations[3]!)
     yield* service.transform((editor) =>
       editor.set({
         name: "fake-implementation",
@@ -255,6 +325,7 @@ it.live("deduplicates and caps implementation locations", () =>
     const result = yield* service.implementation({ file, line: 1, character: 1 })
     expect(result).toHaveLength(100)
     expect(new Set(result.map((item) => item.uri)).size).toBe(100)
+    expect(result.every((item) => typeof item.uri === "string" && item.range !== undefined)).toBe(true)
   }),
 )
 
@@ -736,6 +807,44 @@ it.live("skips custom config servers without extensions", () =>
       Effect.provide(Config.testLayer([new Document({ type: "document", info })])),
     )
     expect(service.status()).toEqual([])
+  }),
+)
+
+it.live("reports an external path as outside the workspace before checking existence", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.resolve(location.directory, "../lsp-missing-external-probe.fake")
+    const failure = yield* service.diagnostics({ file }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("File is outside the workspace:")
+  }),
+)
+
+it.live("rejects a character position past the end of its line", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "short.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-position",
+        command: [process.execPath, path.resolve(import.meta.dir, "fixture/fake-lsp.mjs")],
+        extensions: [".fake"],
+      }),
+    )
+    const failure = yield* service.hover({ file, line: 1, character: 10 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("Character 10 is out of range")
   }),
 )
 
