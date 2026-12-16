@@ -171,6 +171,59 @@ fn inline_tools_show_pending_running_and_finished_lines() {
 }
 
 #[test]
+fn lsp_rows_summarize_operations() {
+    let messages = turn(vec![
+        tool(
+            "call_1",
+            "lsp",
+            completed(
+                json!({ "operation": "hover", "filePath": "/project/src/a.rs", "line": 3, "character": 7 }),
+                "{}",
+                json!({}),
+            ),
+        ),
+        tool(
+            "call_2",
+            "lsp",
+            running(
+                json!({ "operation": "documentSymbol", "filePath": "/project/src/a.rs", "line": 1, "character": 1 }),
+                json!({}),
+            ),
+        ),
+        tool(
+            "call_3",
+            "lsp",
+            completed(
+                json!({
+                    "operation": "workspaceSymbol",
+                    "filePath": "/project/src/a.rs",
+                    "line": 1,
+                    "character": 1,
+                    "query": "connect_endpoint",
+                }),
+                "{}",
+                json!({}),
+            ),
+        ),
+        tool(
+            "call_4",
+            "lsp",
+            failed(
+                json!({ "operation": "hover", "filePath": "/project/src/a.rs", "line": 1, "character": 1 }),
+                "LSP failed",
+            ),
+        ),
+    ]);
+    let h = open(100, 40, messages, Vec::new());
+    h.wait_for_all(&[
+        "   → LSP hover src/a.rs:3:7\n",
+        "   ⋯ LSP documentSymbol src/a.rs\n",
+        "   → LSP workspaceSymbol \"connect_endpoint\" in src/a.rs\n",
+        "   → LSP hover src/a.rs:1:1\n",
+    ]);
+}
+
+#[test]
 fn a_failed_call_shows_its_error_on_click() {
     let messages = turn(vec![tool(
         "call_1",

@@ -20,6 +20,7 @@ import { Locale } from "../util/locale"
 import {
   canonicalToolName,
   finiteNumber,
+  lspToolSummary,
   primitiveInputSummary,
   toolDisplayContent,
   toolDisplayMetadata,
@@ -498,24 +499,10 @@ function runBatch(p: ToolProps): ToolInline {
 }
 
 function lspTitle(
-  input: {
-    operation?: string
-    path?: string
-    line?: number
-    character?: number
-  },
+  input: ToolInput,
   opts: { home?: boolean; directory?: string } = {},
 ): string {
-  const op = input.operation || "request"
-  const file = input.path ? toolPath(input.path, opts) : ""
-  const line = typeof input.line === "number" ? input.line : undefined
-  const char = typeof input.character === "number" ? input.character : undefined
-  const pos = line !== undefined && char !== undefined ? `:${line}:${char}` : ""
-  if (!file) {
-    return `LSP ${op}`
-  }
-
-  return `LSP ${op} ${file}${pos}`
+  return lspToolSummary(input, (file) => toolPath(file, opts))
 }
 
 function runLsp(p: ToolProps): ToolInline {

@@ -49,6 +49,43 @@ pub fn finite_number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|number| number.is_finite())
 }
 
+/// One-line LSP call summary shared by run, mini and the full TUI: position operations name their
+/// position, `documentSymbol` names the file, and `workspaceSymbol` carries its query inside the file.
+pub fn lsp_tool_title(input: ToolInput<'_>, file: Option<String>) -> String {
+    let lsp = LspInput(input);
+    let operation = match lsp.operation().text() {
+        "" => "request",
+        operation => operation,
+    };
+    let file = file.filter(|file| !file.is_empty());
+    if operation == "documentSymbol" {
+        return match file {
+            Some(file) => format!("LSP {operation} {file}"),
+            None => format!("LSP {operation}"),
+        };
+    }
+    if operation == "workspaceSymbol" {
+        let query = lsp.query().text();
+        let mut title = format!("LSP {operation}");
+        if !query.is_empty() {
+            title.push_str(&format!(" \"{query}\""));
+        }
+        if let Some(file) = file {
+            title.push_str(&format!(" in {file}"));
+        }
+        return title;
+    }
+    let number = |value: Option<&Value>| value.filter(|value| value.is_number()).map(js_string);
+    let position = match (number(lsp.line().value()), number(lsp.character().value())) {
+        (Some(line), Some(character)) => format!(":{line}:{character}"),
+        _ => String::new(),
+    };
+    match file {
+        Some(file) => format!("LSP {operation} {file}{position}"),
+        None => format!("LSP {operation}"),
+    }
+}
+
 /// `[key=value, …]` over the string, number, and boolean entries of `input`, in wire order.
 pub fn primitive_input_summary<'a>(input: impl IntoIterator<Item = (&'a String, &'a Value)>, omit: &[&str]) -> String {
     let entries: Vec<_> = input
@@ -551,18 +588,13 @@ fn run_batch(frame: &Frame) -> Option<ToolInline> {
 }
 
 fn run_lsp(frame: &Frame) -> Option<ToolInline> {
-    let input = LspInput(frame.input);
-    let operation = if input.operation().truthy() { input.operation().js() } else { "request".to_owned() };
-    let file = frame.path(frame.input.legacy_path())?;
-    if file.is_empty() {
-        return Some(inline("→", format!("LSP {operation}")));
-    }
-    let number = |value: Option<&Value>| value.filter(|value| value.is_number()).map(js_string);
-    let position = match (number(input.line().value()), number(input.character().value())) {
-        (Some(line), Some(character)) => format!(":{line}:{character}"),
-        _ => String::new(),
-    };
-    Some(inline("→", format!("LSP {operation} {file}{position}")))
+    let file = frame
+        .input
+        .legacy_path()
+        .str()
+        .filter(|path| !path.is_empty())
+        .map(|path| tool_path(path, frame.directory, None));
+    Some(inline("→", lsp_tool_title(frame.input, file)))
 }
 
 fn run_shell(frame: &Frame) -> Option<ToolInline> {

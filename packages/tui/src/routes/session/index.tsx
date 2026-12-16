@@ -57,6 +57,7 @@ import {
   executeCallSummary,
   fitExecuteCallSummary,
   finiteNumber,
+  lspToolSummary,
   primitiveInputSummary,
   toolDisplayContent,
   toolDisplayMetadata,
@@ -3035,6 +3036,9 @@ function ToolPart(props: { part: SessionMessageAssistantTool; messageID: string;
       <Match when={display() === "read"}>
         <Read {...toolprops} />
       </Match>
+      <Match when={display() === "lsp"}>
+        <Lsp {...toolprops} />
+      </Match>
       <Match when={display() === "grep"}>
         <Grep {...toolprops} />
       </Match>
@@ -3692,6 +3696,23 @@ function Read(props: ToolProps) {
         )}
       </For>
     </>
+  )
+}
+
+function Lsp(props: ToolProps) {
+  const pathFormatter = usePathFormatter()
+  const isRunning = createMemo(() => props.part.state.status === "running")
+  const summary = createMemo(() => lspToolSummary(props.input, pathFormatter.format))
+  return (
+    <InlineTool
+      icon="→"
+      pending="Requesting LSP…"
+      complete={Boolean(stringValue(props.input.operation))}
+      spinner={isRunning()}
+      part={props.part}
+    >
+      {summary()}
+    </InlineTool>
   )
 }
 

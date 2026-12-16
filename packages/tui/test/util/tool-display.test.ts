@@ -4,6 +4,7 @@ import {
   canonicalToolName,
   finiteNumber,
   fitExecuteCallSummary,
+  lspToolSummary,
   primitiveInputSummary,
   toolDisplayMetadata,
   webSearchProviderLabel,
@@ -19,6 +20,50 @@ test("normalizes shared tool primitives", () => {
   expect([finiteNumber(-1.5), finiteNumber(Number.NaN), finiteNumber("1")]).toEqual([-1.5, undefined, undefined])
   expect(primitiveInputSummary({ command: "pwd", count: 2, nested: {} })).toBe("[command=pwd, count=2]")
   expect(primitiveInputSummary({ path: "src/a.ts", line: 2 }, ["path"])).toBe("[line=2]")
+})
+
+describe("lspToolSummary", () => {
+  const format = (path: string) => (path.startsWith("/work/project/") ? path.slice("/work/project/".length) : path)
+
+  test("summarizes position operations with formatted paths and positions", () => {
+    expect(
+      lspToolSummary({ operation: "hover", filePath: "/work/project/src/a.ts", line: 3, character: 7 }, format),
+    ).toBe("LSP hover src/a.ts:3:7")
+    expect(lspToolSummary({ operation: "findReferences", path: "src/a.ts", line: 0, character: 0 }, format)).toBe(
+      "LSP findReferences src/a.ts:0:0",
+    )
+    expect(lspToolSummary({ operation: "hover", filePath: "/work/project/a.ts", line: 3, character: "x" }, format)).toBe(
+      "LSP hover a.ts",
+    )
+  })
+
+  test("summarizes symbol operations without a position", () => {
+    expect(
+      lspToolSummary({ operation: "documentSymbol", filePath: "/work/project/a.ts", line: 1, character: 1 }, format),
+    ).toBe("LSP documentSymbol a.ts")
+    expect(
+      lspToolSummary(
+        {
+          operation: "workspaceSymbol",
+          filePath: "/work/project/src/a.ts",
+          line: 1,
+          character: 1,
+          query: "connect_endpoint",
+        },
+        format,
+      ),
+    ).toBe('LSP workspaceSymbol "connect_endpoint" in src/a.ts')
+    expect(
+      lspToolSummary({ operation: "workspaceSymbol", filePath: "/work/project/src/a.ts", query: "" }, format),
+    ).toBe("LSP workspaceSymbol in src/a.ts")
+  })
+
+  test("falls back when the input is incomplete", () => {
+    expect(lspToolSummary({}, format)).toBe("LSP request")
+    expect(lspToolSummary({ filePath: "/work/project/a.ts" }, format)).toBe("LSP request a.ts")
+    expect(lspToolSummary({ operation: "documentSymbol" }, format)).toBe("LSP documentSymbol")
+    expect(lspToolSummary({ operation: "workspaceSymbol", query: "foo" }, format)).toBe('LSP workspaceSymbol "foo"')
+  })
 })
 
 describe("webSearchProviderLabel", () => {

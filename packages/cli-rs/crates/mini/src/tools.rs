@@ -3,8 +3,8 @@
 
 use opencode_api::generated::{SessionMessageAssistantToolState as State, ToolContent};
 use opencode_tui_ui::tool_info::{
-    LspInput, QuestionInput, SearchInput, ShellInput, SkillInput, SubagentInput, Todo, TodoInput, TodoStatus,
-    ToolInput, ToolKind, WebFetchInput, WebSearchInput, WriteInput, canonical_tool_name, normalize_metadata,
+    QuestionInput, SearchInput, ShellInput, SkillInput, SubagentInput, Todo, TodoInput, TodoStatus, ToolInput,
+    ToolKind, WebFetchInput, WebSearchInput, WriteInput, canonical_tool_name, lsp_tool_title, normalize_metadata,
     primitive_input_summary, todo_marker, tool_display_content, tool_display_metadata, tool_output_text, tool_path,
     web_search_provider_label,
 };
@@ -401,21 +401,8 @@ fn question_final(frame: &Frame) -> String {
 }
 
 fn lsp_title(frame: &Frame) -> String {
-    let input = LspInput(frame.input);
-    let operation = match input.operation().text() {
-        "" => "request",
-        operation => operation,
-    };
-    let file = frame.input.legacy_path().text();
-    if file.is_empty() {
-        return format!("LSP {operation}");
-    }
-    let number = |value: Option<&Value>| value.filter(|value| value.is_number()).map(opencode_api::js::js_string);
-    let position = match (number(input.line().value()), number(input.character().value())) {
-        (Some(line), Some(character)) => format!(":{line}:{character}"),
-        _ => String::new(),
-    };
-    format!("LSP {operation} {}{position}", frame.path(file, false))
+    let file = frame.input.legacy_path().str().filter(|path| !path.is_empty()).map(|path| frame.path(path, false));
+    lsp_tool_title(frame.input, file)
 }
 
 fn snapshot(frame: &Frame) -> Option<Snapshot> {

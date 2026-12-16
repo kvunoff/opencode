@@ -135,6 +135,27 @@ const cases: Array<[string, string, unknown, string?]> = [
   ["lsp full", "lsp", completed({ operation: "hover", filePath: "/work/project/a.ts", line: 3, character: 7 })],
   ["lsp no position", "lsp", running({ operation: "definition", filePath: "b.ts", line: 3 })],
   ["lsp no file", "lsp", running({})],
+  [
+    "lsp document symbol",
+    "lsp",
+    completed({ operation: "documentSymbol", filePath: "/work/project/a.ts", line: 1, character: 1 }),
+  ],
+  [
+    "lsp workspace symbol",
+    "lsp",
+    completed({
+      operation: "workspaceSymbol",
+      filePath: "/work/project/src/a.ts",
+      line: 1,
+      character: 1,
+      query: "connect_endpoint",
+    }),
+  ],
+  [
+    "lsp workspace all",
+    "lsp",
+    running({ operation: "workspaceSymbol", filePath: "b.ts", query: "" }),
+  ],
   ["webfetch", "webfetch", completed({ url: "https://example.com", format: "markdown" })],
   ["webfetch none", "webfetch", running({})],
   ["websearch exa", "websearch", completed({ query: "rust serde" }, { provider: "exa" })],

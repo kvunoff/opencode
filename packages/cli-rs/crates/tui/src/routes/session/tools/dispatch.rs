@@ -114,7 +114,7 @@ impl Tool {
         }
         // `toolDisplay`: every tool without a view of its own shares the generic one.
         let display = match ToolKind::of(&part.name) {
-            ToolKind::Invalid | ToolKind::Batch | ToolKind::List | ToolKind::Lsp => ToolKind::Other,
+            ToolKind::Invalid | ToolKind::Batch | ToolKind::List => ToolKind::Other,
             ToolKind::Context | ToolKind::ExternalDirectory | ToolKind::DoomLoop => ToolKind::Other,
             kind => kind,
         };
@@ -136,6 +136,7 @@ impl Tool {
                 ToolKind::Todo => Box::new(todo::Todo::new(cx)),
                 ToolKind::Question => Box::new(question::Question::new(cx)),
                 ToolKind::Skill => inline::row(cx, inline::skill),
+                ToolKind::Lsp => inline::row(cx, inline::lsp),
                 _ => Box::new(generic::Generic::new(cx)),
             };
             self.body.add(body.root());

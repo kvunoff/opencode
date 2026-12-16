@@ -1,6 +1,8 @@
-use super::dispatch::{Inline, InlineTool, Props, ToolView, finite, format_path, number};
+use super::dispatch::{Inline, InlineTool, Props, Status, ToolView, finite, format_path, number};
 use crate::routes::session::messages::list::Context;
-use opencode_tui_ui::tool_info::{SearchInput, SkillInput, WebFetchInput, WebSearchInput, web_search_provider_name};
+use opencode_tui_ui::tool_info::{
+    SearchInput, SkillInput, WebFetchInput, WebSearchInput, lsp_tool_title, web_search_provider_name,
+};
 use opentui::prelude::View;
 
 type Line = fn(&Context<'_>, &Props<'_>) -> Inline;
@@ -74,5 +76,14 @@ pub(super) fn skill(_cx: &Context<'_>, props: &Props<'_>) -> Inline {
     Inline {
         text: format!("Skill \"{}\"", name.unwrap_or_default()),
         ..Inline::new(props, "→", "Loading skill…", name.is_some_and(|name| !name.is_empty()))
+    }
+}
+
+pub(super) fn lsp(cx: &Context<'_>, props: &Props<'_>) -> Inline {
+    let file = props.input.legacy_path().str().filter(|path| !path.is_empty()).map(|path| format_path(cx, Some(path)));
+    Inline {
+        text: lsp_tool_title(props.input, file),
+        spinner: props.status() == Status::Running,
+        ..Inline::new(props, "→", "Requesting LSP…", props.input.get("operation").non_empty().is_some())
     }
 }

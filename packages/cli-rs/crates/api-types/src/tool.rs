@@ -193,7 +193,7 @@ input_views! {
     EditInput { patch_text: "patchText" }
     PatchInput { patch_text: "patchText" }
     SearchInput { pattern: "pattern" }
-    LspInput { operation: "operation", line: "line", character: "character" }
+    LspInput { operation: "operation", line: "line", character: "character", query: "query" }
     SubagentInput { agent: "agent", subagent_type: "subagent_type", description: "description", session_id: "sessionID", model: "model" }
     TodoInput { todos: "todos" }
     QuestionInput { questions: "questions" }

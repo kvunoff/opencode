@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import type { JsonValue } from "@opencode/client"
 import { normalizeTool, toolInlineInfo, toolOutputText, toolPath, toolScroll } from "../../src/mini/tool"
 import { canonicalToolPart } from "./fixture/tool-part"
 
@@ -102,6 +103,32 @@ describe("Mini tool presentation", () => {
         time: {},
       }),
     ).toBe('→ Skill "effect"')
+  })
+
+  test("renders compact LSP operation titles", () => {
+    const part = (input: Record<string, JsonValue>) =>
+      canonicalToolPart("lsp", {
+        status: "completed",
+        input,
+        metadata: {},
+        content: [{ type: "text", text: "" }],
+      })
+    const title = (input: Record<string, JsonValue>) => toolInlineInfo(part(input), "/work/project").title
+    expect(title({ operation: "hover", filePath: "/work/project/src/a.ts", line: 3, character: 7 })).toBe(
+      "LSP hover src/a.ts:3:7",
+    )
+    expect(title({ operation: "documentSymbol", filePath: "/work/project/src/a.ts", line: 1, character: 1 })).toBe(
+      "LSP documentSymbol src/a.ts",
+    )
+    expect(
+      title({
+        operation: "workspaceSymbol",
+        filePath: "/work/project/src/a.ts",
+        line: 1,
+        character: 1,
+        query: "connect_endpoint",
+      }),
+    ).toBe('LSP workspaceSymbol "connect_endpoint" in src/a.ts')
   })
 
   test("renders compact search metadata", () => {

@@ -129,6 +129,35 @@ export function webSearchProviderLabel(provider: unknown) {
   return name ? `Web Search via ${name}` : "Web Search"
 }
 
+export function lspToolSummary(
+  input: {
+    operation?: unknown
+    path?: unknown
+    filePath?: unknown
+    line?: unknown
+    character?: unknown
+    query?: unknown
+  },
+  formatPath: (value: string) => string = (value) => value,
+) {
+  const operation = (typeof input.operation === "string" && input.operation) || "request"
+  const rawFile =
+    (typeof input.path === "string" && input.path) || (typeof input.filePath === "string" && input.filePath) || ""
+  const file = rawFile ? formatPath(rawFile) : ""
+  if (operation === "documentSymbol") {
+    return `LSP ${operation}${file ? ` ${file}` : ""}`
+  }
+  if (operation === "workspaceSymbol") {
+    const query = typeof input.query === "string" ? input.query : ""
+    const detail = [query ? `"${query}"` : "", file ? `in ${file}` : ""].filter(Boolean).join(" ")
+    return `LSP ${operation}${detail ? ` ${detail}` : ""}`
+  }
+  const line = finiteNumber(input.line)
+  const character = finiteNumber(input.character)
+  const position = line !== undefined && character !== undefined ? `:${line}:${character}` : ""
+  return `LSP ${operation}${file ? ` ${file}${position}` : ""}`
+}
+
 export function toolDisplayMetadata(state: unknown): Record<string, unknown> {
   if (!state || typeof state !== "object" || Array.isArray(state)) return {}
   if (!("status" in state) || state.status === "streaming") return {}
