@@ -167,7 +167,7 @@ function helpers(input: Services) {
           platform === "win32" ? path.join(venv, "Scripts", "python.exe") : path.join(venv, "bin", "python")
         if (yield* exists(python)) return { pythonPath: python } as Record<string, string>
       }
-      return {} as Record<string, string>
+      return undefined
     })
 
   const findProjectBinary = (root: string, relative: string) =>
@@ -291,7 +291,7 @@ export function make(services: Services): Schema.Server[] {
         let bin = h.whichCmd("vue-language-server")
         if (!bin) bin = yield* h.npmWhich("@vue/language-server")
         if (!bin) return undefined
-        return { command: [bin, "--stdio"], initialization: {} }
+        return { command: [bin, "--stdio"] }
       }),
   )
 
@@ -504,7 +504,7 @@ export function make(services: Services): Schema.Server[] {
         }
         if (!binary) return undefined
         const initialization = yield* h.pythonInitialization(root)
-        return { command: [binary, "server"], initialization }
+        return { command: [binary, "server"], ...(initialization ? { initialization } : {}) }
       }),
   )
 
@@ -524,7 +524,7 @@ export function make(services: Services): Schema.Server[] {
         }
         if (!binary) return undefined
         const initialization = yield* h.pythonInitialization(root)
-        return { command: [binary, "--stdio"], initialization }
+        return { command: [binary, "--stdio"], ...(initialization ? { initialization } : {}) }
       }),
   )
 
@@ -876,7 +876,7 @@ export function make(services: Services): Schema.Server[] {
         let binary = h.whichCmd("svelteserver")
         if (!binary) binary = yield* h.npmWhich("svelte-language-server")
         if (!binary) return undefined
-        return { command: [binary, "--stdio"], initialization: {} }
+        return { command: [binary, "--stdio"] }
       }),
   )
 

@@ -718,7 +718,7 @@ export const create = (options: {
         yield* Ref.set(trailing, false)
         yield* Ref.set(publishedAt, yield* Clock.currentTimeMillis)
         const changed = diffs.files()
-        const progressDiagnostics = executeDiagnostics(calls)
+        const progressDiagnostics = executeDiagnostics(calls, changed)
         yield* context.progress({
           toolCalls: calls.slice(),
           ...(changed.length > 0 ? { files: changed } : {}),
@@ -904,7 +904,7 @@ export const create = (options: {
           })),
         ]
         const changed = diffs.files()
-        const diagnostics = executeDiagnostics(toolCalls)
+        const diagnostics = executeDiagnostics(toolCalls, changed)
         const metadata: Metadata = {
           toolCalls,
           ...(value.error ? { error: true } : {}),
@@ -1502,17 +1502,25 @@ function rowMetadata(metadata: Metadata | undefined) {
 
 // File-tool diagnostics ride each inner call's metadata; the execute call also exposes them at the top level so
 // script file cards in TUI and desktop can render errors by path without walking nested calls.
-function executeDiagnostics(calls: readonly ExecuteCall[]) {
+function executeDiagnostics(
+  calls: readonly ExecuteCall[],
+  changedFiles: ReadonlyArray<{ readonly file: string }>,
+) {
   const diagnostics = new Map<string, unknown[]>()
   for (const call of calls) {
-    // Write and edit omit diagnostics when clean, so an earlier call's errors for their path are stale.
-    if ((call.tool === "write" || call.tool === "edit") && typeof call.input?.path === "string") {
-      diagnostics.delete(call.input.path)
+    // Write and edit omit diagnostics when clean, so an earlier completed call's errors for their path are stale.
+    if (
+      call.status === "completed" &&
+      (call.tool === "write" || call.tool === "edit") &&
+      typeof call.input?.path === "string"
+    ) {
+      diagnostics.delete(canonicalDiagnosticPath(call.input.path, changedFiles))
     }
     const value = call.metadata?.diagnostics
     if (!value || typeof value !== "object" || Array.isArray(value)) continue
     for (const [file, items] of Object.entries(value as Record<string, unknown>)) {
       if (!Array.isArray(items)) continue
+      const target = canonicalDiagnosticPath(file, changedFiles)
       const seen = new Set<string>()
       const unique = items.filter((item) => {
         const key = JSON.stringify(item)
@@ -1520,11 +1528,32 @@ function executeDiagnostics(calls: readonly ExecuteCall[]) {
         seen.add(key)
         return true
       })
-      if (unique.length === 0) diagnostics.delete(file)
-      else diagnostics.set(file, unique)
+      if (unique.length === 0) diagnostics.delete(target)
+      else diagnostics.set(target, unique)
     }
   }
   return diagnostics.size > 0 ? Object.fromEntries(diagnostics) : undefined
+}
+
+// Inner write/edit diagnostics use the raw input path, while script file cards use the resolved Location-relative
+// resource. Match that resource to key script diagnostics the same way the cards look them up.
+function canonicalDiagnosticPath(file: string, changedFiles: ReadonlyArray<{ readonly file: string }>) {
+  const normalized = normalizeDiagnosticPath(file)
+  let best: string | undefined
+  let bestLength = -1
+  for (const changed of changedFiles) {
+    const candidate = normalizeDiagnosticPath(changed.file)
+    if (candidate === normalized) return changed.file
+    if (normalized.endsWith(`/${candidate}`) && candidate.length > bestLength) {
+      best = changed.file
+      bestLength = candidate.length
+    }
+  }
+  return best ?? file
+}
+
+function normalizeDiagnosticPath(file: string) {
+  return file.replaceAll("\\", "/").replace(/^(\.\/)+/, "")
 }
 
 // Rows are display only, since the tools already got the full input: each string keeps a head, and once one script's

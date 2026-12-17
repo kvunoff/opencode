@@ -499,7 +499,8 @@ const layer = Layer.effect(
           }
           command = prepared.command
           env = { ...target.server.env, ...prepared.env }
-          initialization = { ...target.server.initialization, ...prepared.initialization }
+          const merged = { ...target.server.initialization, ...prepared.initialization }
+          initialization = Object.keys(merged).length > 0 ? merged : undefined
         }
         if (command.length === 0) {
           return {

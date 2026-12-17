@@ -648,6 +648,105 @@ describe("Bun", () => {
     ])
   })
 
+  test("execute canonicalizes inner diagnostics to script file card paths", async () => {
+    const diagnostic = (message: string) => ({
+      severity: 1,
+      message,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    })
+    const edit: Info = {
+      name: "edit",
+      description: "Edit a file",
+      input: Schema.Struct({ path: Schema.String }),
+      output: Schema.String,
+      execute: ({ path }) =>
+        Effect.succeed({
+          output: `Edited ${path}`,
+          metadata: {
+            files: [{ file: "src/a.ts", status: "modified", additions: 1, deletions: 0, patch: "+x" }],
+            diagnostics: { [path]: [diagnostic("canonical problem")] },
+          },
+        }),
+    }
+    const patch: Info = {
+      name: "patch",
+      description: "Patch a file",
+      input: Schema.Struct({ path: Schema.String }),
+      output: Schema.String,
+      execute: ({ path }) =>
+        Effect.succeed({
+          output: "Patched",
+          metadata: {
+            files: [{ file: path, status: "modified", additions: 0, deletions: 0, patch: "" }],
+            diagnostics: { [path]: [] },
+          },
+        }),
+    }
+    const result = await Effect.runPromise(
+      createCodeMode(new Map([["edit", edit], ["patch", patch]])).execute(
+        {
+          code: `await tools.edit({ path: "/abs/project/src/a.ts" })
+            await tools.patch({ path: "src/a.ts" })`,
+        },
+        context,
+      ),
+    )
+    expect(result.metadata?.diagnostics).toBeUndefined()
+    expect(result.metadata?.toolCalls[0]?.metadata).toEqual({
+      diagnostics: { "/abs/project/src/a.ts": [diagnostic("canonical problem")] },
+    })
+  })
+
+  test("execute clears canonical diagnostics for a clean patch and preserves them after failed edits", async () => {
+    const diagnostic = (message: string) => ({
+      severity: 1,
+      message,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    })
+    const edit: Info = {
+      name: "edit",
+      description: "Edit a file",
+      input: Schema.Struct({ path: Schema.String, fail: Schema.optional(Schema.Boolean) }),
+      output: Schema.String,
+      execute: ({ path, fail }) =>
+        fail
+          ? Effect.fail(new Tool.Error({ message: "failed edit" }))
+          : Effect.succeed({
+              output: `Edited ${path}`,
+              metadata: {
+                files: [{ file: path, status: "modified", additions: 1, deletions: 0, patch: "+x" }],
+                diagnostics: { [path]: [diagnostic(`${path} problem`)] },
+              },
+            }),
+    }
+    const patch: Info = {
+      name: "patch",
+      description: "Patch a file",
+      input: Schema.Struct({ path: Schema.String }),
+      output: Schema.String,
+      execute: ({ path }) =>
+        Effect.succeed({
+          output: "Patched",
+          metadata: {
+            files: [{ file: path, status: "deleted", additions: 0, deletions: 1, patch: "" }],
+            diagnostics: { [path]: [] },
+          },
+        }),
+    }
+    const result = await Effect.runPromise(
+      createCodeMode(new Map([["edit", edit], ["patch", patch]])).execute(
+        {
+          code: `await tools.edit({ path: "a.fake" })
+            await tools.edit({ path: "b.fake" })
+            try { await tools.edit({ path: "a.fake", fail: true }) } catch {}
+            await tools.patch({ path: "a.fake" })`,
+        },
+        context,
+      ),
+    )
+    expect(result.metadata?.diagnostics).toEqual({ "b.fake": [diagnostic("b.fake problem")] })
+  })
+
   test("a namespaced tool named like a file tool records no changes", async () => {
     const tool = (name: string, namespace?: string): Info => ({
       name,

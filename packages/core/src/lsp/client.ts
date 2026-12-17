@@ -73,17 +73,22 @@ type Registration = {
   readonly registerOptions?: { readonly identifier?: string; readonly workspaceDiagnostics?: boolean }
 }
 
+type PullEntry = {
+  readonly seq: number
+  readonly diagnostics: unknown[]
+}
+
 type PullScope =
   | {
       readonly kind: "workspace"
       readonly channel: string
-      readonly diagnostics: Map<string, unknown[]>
+      readonly diagnostics: Map<string, PullEntry>
     }
   | {
       readonly kind: "document"
       readonly channel: string
       readonly uri: string
-      readonly diagnostics: Map<string, unknown[]>
+      readonly diagnostics: Map<string, PullEntry>
     }
 
 const DIAGNOSTICS_DEBOUNCE_MS = 150
@@ -236,6 +241,7 @@ export class Client {
   private readonly pushDiagnostics = new Map<string, unknown[]>()
   private readonly pullDiagnostics = new Map<string, unknown[]>()
   private readonly pullScopes = new Map<string, PullScope>()
+  private pullGeneration = 0
   private readonly published = new Map<string, { at: number; version?: number }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
   private readonly opened = new Map<string, { version: number; text: string }>()
@@ -258,7 +264,8 @@ export class Client {
     this.root = options.root
     this.path = options.path
     this.env = options.env ?? {}
-    this.initializationOptions = options.initialization
+    this.initializationOptions =
+      options.initialization && Object.keys(options.initialization).length > 0 ? options.initialization : undefined
     this.refresh = options.refresh ?? "change"
     this.timeoutMs = options.timeoutMs ?? 30_000
     this.initializationTimeoutMs = options.initializationTimeoutMs ?? INITIALIZE_TIMEOUT_MS
@@ -516,11 +523,7 @@ export class Client {
 
   private documentPullSupported() {
     for (const registration of this.registrations.values()) {
-      if (
-        registration.method === "textDocument/diagnostic" &&
-        registration.registerOptions?.workspaceDiagnostics !== true
-      )
-        return true
+      if (registration.method === "textDocument/diagnostic") return true
     }
     return false
   }
@@ -942,12 +945,28 @@ export class Client {
   }
 
   private rebuildPullDiagnostics() {
-    const merged = new Map<string, unknown[]>()
+    const channels = new Map<string, Map<string, { seq: number; diagnostics: unknown[] }>>()
     for (const scope of this.pullScopes.values()) {
-      for (const [uri, diagnostics] of scope.diagnostics) {
-        if (diagnostics.length === 0) continue
+      let entries = channels.get(scope.channel)
+      if (!entries) {
+        entries = new Map()
+        channels.set(scope.channel, entries)
+      }
+      for (const [uri, entry] of scope.diagnostics) {
+        const current = entries.get(uri)
+        if (!current || entry.seq > current.seq) {
+          entries.set(uri, { seq: entry.seq, diagnostics: entry.diagnostics.slice() })
+        } else if (entry.seq === current.seq && entry.diagnostics.length > 0) {
+          current.diagnostics.push(...entry.diagnostics)
+        }
+      }
+    }
+    const merged = new Map<string, unknown[]>()
+    for (const entries of channels.values()) {
+      for (const [uri, entry] of entries) {
+        if (entry.diagnostics.length === 0) continue
         const existing = merged.get(uri) ?? []
-        existing.push(...diagnostics)
+        existing.push(...entry.diagnostics)
         merged.set(uri, existing)
       }
     }
@@ -960,6 +979,7 @@ export class Client {
 
   private async pull(uri: string, timeoutMs: number, mode: "document" | "full") {
     const deadline = Date.now() + timeoutMs
+    const generation = ++this.pullGeneration
     let handled = false
     let failure: unknown
     const results: unknown[] = []
@@ -967,7 +987,7 @@ export class Client {
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
     if (workspaceSupported) {
       try {
-        await this.pullWorkspaceDiagnostics(deadline)
+        await this.pullWorkspaceDiagnostics(deadline, generation)
         handled = true
         results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
@@ -976,7 +996,7 @@ export class Client {
     }
     if (documentSupported) {
       try {
-        await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
+        await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()), generation)
         handled = true
         results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
@@ -988,7 +1008,7 @@ export class Client {
   }
 
   private async collectPullRequests(
-    requests: ReadonlyArray<{ readonly key: string; readonly request: Promise<unknown> }>,
+    requests: ReadonlyArray<{ readonly key: string; readonly request: Promise<unknown>; readonly primary?: boolean }>,
   ) {
     return new Promise<{
       successes: Array<{ readonly key: string; readonly value: unknown }>
@@ -997,6 +1017,8 @@ export class Client {
       const successes: Array<{ readonly key: string; readonly value: unknown }> = []
       const failures: unknown[] = []
       let remaining = requests.length
+      let primaryPending = requests.filter((request) => request.primary).length
+      let fullSuccess = false
       let timer: ReturnType<typeof setTimeout> | undefined
       let finished = false
       const finish = () => {
@@ -1007,20 +1029,24 @@ export class Client {
       }
       const maybeFinish = () => {
         if (remaining === 0) return finish()
-        if (successes.length === 0 || timer) return
+        if (finished || primaryPending > 0 || !fullSuccess || successes.length === 0 || timer) return
         timer = setTimeout(finish, DIAGNOSTICS_SECONDARY_GRACE_MS)
         ;(timer as { unref?: () => void }).unref?.()
       }
-      for (const { key, request } of requests) {
-        request.then(
+      for (const request of requests) {
+        request.request.then(
           (value) => {
             remaining--
+            if (request.primary) primaryPending--
             if (finished) return
-            successes.push({ key, value })
+            successes.push({ key: request.key, value })
+            const report = record(value)
+            if (report && report.kind !== "unchanged") fullSuccess = true
             maybeFinish()
           },
           (error) => {
             remaining--
+            if (request.primary) primaryPending--
             if (finished) return
             failures.push(error)
             maybeFinish()
@@ -1031,23 +1057,27 @@ export class Client {
     })
   }
 
-  private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>) {
+  private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>, generation: number) {
     const key = this.pullScopeKey({ kind: "document", channel }, uri)
     const previous = this.pullScopes.get(key)
     const previousDiagnostics = previous?.kind === "document" ? previous.diagnostics : undefined
-    const next = new Map<string, unknown[]>()
-    if (Array.isArray(report.items)) next.set(uri, normalizeDiagnostics(report.items))
+    const next = new Map<string, PullEntry>()
+    if (Array.isArray(report.items)) {
+      next.set(uri, { seq: generation, diagnostics: normalizeDiagnostics(report.items) })
+    }
     const documents = record(report.relatedDocuments)
     if (documents) {
       for (const [target, raw] of Object.entries(documents)) {
         const relatedReport = record(raw)
         if (!relatedReport) continue
         if (relatedReport.kind === "unchanged") {
-          const previousDiagnosticsForTarget = previousDiagnostics?.get(target)
-          if (previousDiagnosticsForTarget) next.set(target, previousDiagnosticsForTarget)
+          const previousEntry = previousDiagnostics?.get(target)
+          if (previousEntry) next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
           continue
         }
-        if (Array.isArray(relatedReport.items)) next.set(target, normalizeDiagnostics(relatedReport.items))
+        if (Array.isArray(relatedReport.items)) {
+          next.set(target, { seq: generation, diagnostics: normalizeDiagnostics(relatedReport.items) })
+        }
       }
     }
     // Reinsert so this source is the most recent one when related documents overlap.
@@ -1055,22 +1085,24 @@ export class Client {
     this.pullScopes.set(key, { kind: "document", channel, uri, diagnostics: next })
   }
 
-  private updateWorkspacePullScope(channel: string, report: Record<string, unknown>) {
+  private updateWorkspacePullScope(channel: string, report: Record<string, unknown>, generation: number) {
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
     const previousDiagnostics = previous?.kind === "workspace" ? previous.diagnostics : undefined
-    const next = new Map<string, unknown[]>()
+    const next = new Map<string, PullEntry>()
     if (Array.isArray(report.items)) {
       for (const raw of report.items) {
         const item = record(raw)
         const target = item?.uri
         if (typeof target !== "string") continue
         if (item?.kind === "unchanged") {
-          const previousDiagnosticsForTarget = previousDiagnostics?.get(target)
-          if (previousDiagnosticsForTarget) next.set(target, previousDiagnosticsForTarget)
+          const previousEntry = previousDiagnostics?.get(target)
+          if (previousEntry) next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
           continue
         }
-        if (Array.isArray(item?.items)) next.set(target, normalizeDiagnostics(item.items))
+        if (Array.isArray(item?.items)) {
+          next.set(target, { seq: generation, diagnostics: normalizeDiagnostics(item.items) })
+        }
       }
     }
     this.pullScopes.set(key, { kind: "workspace", channel, diagnostics: next })
@@ -1083,23 +1115,19 @@ export class Client {
     }
   }
 
-  private async pullDocumentDiagnostics(uri: string, timeoutMs: number) {
+  private async pullDocumentDiagnostics(uri: string, timeoutMs: number, generation: number) {
     const deadline = Date.now() + timeoutMs
     const identifiers = [
       ...new Set(
         [...this.registrations.values()]
-          .filter(
-            (registration) =>
-              registration.method === "textDocument/diagnostic" &&
-              registration.registerOptions?.workspaceDiagnostics !== true,
-          )
+          .filter((registration) => registration.method === "textDocument/diagnostic")
           .flatMap((registration) =>
             registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [],
           ),
       ),
     ]
     const requests = [
-      { key: "", request: this.requestPullDocument(uri, deadline) },
+      { key: "", primary: true, request: this.requestPullDocument(uri, deadline) },
       ...identifiers.map((identifier) => ({
         key: identifier,
         request: this.requestPullDocument(uri, deadline, identifier),
@@ -1111,7 +1139,7 @@ export class Client {
         const report = record(success.value)
         if (!report) continue
         if (report.kind === "unchanged") continue
-        this.updateDocumentPullScope(success.key, uri, report)
+        this.updateDocumentPullScope(success.key, uri, report, generation)
       }
       this.rebuildPullDiagnostics()
       return
@@ -1120,7 +1148,7 @@ export class Client {
     throw failure ?? new Error("Language server did not return diagnostics")
   }
 
-  private async pullWorkspaceDiagnostics(deadline: number) {
+  private async pullWorkspaceDiagnostics(deadline: number, generation: number) {
     const identifiers = [
       ...new Set(
         [...this.registrations.values()]
@@ -1135,7 +1163,7 @@ export class Client {
       ),
     ]
     const requests = [
-      { key: "", request: this.requestWorkspaceDiagnostic(deadline) },
+      { key: "", primary: true, request: this.requestWorkspaceDiagnostic(deadline) },
       ...identifiers.map((identifier) => ({
         key: identifier,
         request: this.requestWorkspaceDiagnostic(deadline, identifier),
@@ -1149,7 +1177,7 @@ export class Client {
     for (const success of settled.successes) {
       const report = record(success.value)
       if (!report) continue
-      this.updateWorkspacePullScope(success.key, report)
+      this.updateWorkspacePullScope(success.key, report, generation)
     }
     this.rebuildPullDiagnostics()
   }

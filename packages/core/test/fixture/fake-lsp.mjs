@@ -34,9 +34,14 @@ const cwdFile = value("cwd-file")
 const watchLog = value("watch-log")
 const relatedFile = value("related-file")
 const relatedOnce = flag("related-once")
+const relatedCleanOwn = flag("related-clean-own")
 const pullUnchanged = flag("pull-unchanged")
 const syncNone = flag("sync-none")
 const ignoreIdentifier = flag("ignore-identifier")
+const identifierUnchanged = flag("identifier-unchanged")
+const identifierEmpty = flag("identifier-empty")
+const delayPrimary = Number(value("delay-primary") ?? 0)
+const messageLog = value("message-log")
 const workspaceHide = value("workspace-hide")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
@@ -101,6 +106,9 @@ function handle(message) {
   if (message.id !== undefined && message.method === undefined) return
   const method = message.method
   const params = message.params ?? {}
+  if (messageLog && (method === "initialize" || method === "workspace/didChangeConfiguration")) {
+    fs.appendFileSync(messageLog, `${JSON.stringify({ method, params })}\n`)
+  }
   if (method === "initialize") {
     if (initFailure) {
       fs.appendFileSync(initFailure, "spawned\n")
@@ -223,9 +231,24 @@ function handle(message) {
   if (method === "textDocument/diagnostic") {
     const uri = params.textDocument?.uri
     if (hang) return
-    if (ignoreIdentifier && params.identifier !== undefined) return
+    const identifier = params.identifier !== undefined
+    if (ignoreIdentifier && identifier) return
     if (errorMethod === method) return error(message.id, method)
-    if (workspaceMode === "only") return respond(message.id, { kind: "full", items: [] })
+    if (identifier && identifierUnchanged) {
+      return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
+    }
+    if (identifier && identifierEmpty) return respond(message.id, { kind: "full", items: [] })
+    if (relatedCleanOwn && relatedFile && uri === pathToFileURL(path.resolve(relatedFile)).href) {
+      return respond(message.id, { kind: "full", items: [] })
+    }
+    if (workspaceMode === "only") {
+      const report = { kind: "full", items: [] }
+      if (!identifier && delayPrimary > 0) {
+        setTimeout(() => respond(message.id, report), delayPrimary)
+        return
+      }
+      return respond(message.id, report)
+    }
     documentPulls++
     if (pullUnchanged && documentPulls > 1) {
       return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
@@ -238,11 +261,16 @@ function handle(message) {
           },
         }
       : undefined
-    return respond(message.id, {
+    const report = {
       kind: "full",
       items: diagnosticsFor(uri),
       ...(relatedDocuments ? { relatedDocuments } : {}),
-    })
+    }
+    if (!identifier && delayPrimary > 0) {
+      setTimeout(() => respond(message.id, report), delayPrimary)
+      return
+    }
+    return respond(message.id, report)
   }
   if (method === "workspace/diagnostic") {
     if (hang) return

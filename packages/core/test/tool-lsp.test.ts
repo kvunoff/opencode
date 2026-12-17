@@ -508,6 +508,33 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("patch reports empty diagnostics lists for clean files", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const gone = path.join(tmp.path, "gone.fake")
+      return Effect.promise(() => fs.writeFile(gone, "bye\n")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--empty"))
+              const patch = [
+                "*** Begin Patch",
+                "*** Add File: clean.fake",
+                "+ok",
+                "*** Delete File: gone.fake",
+                "*** End Patch",
+              ].join("\n")
+              const settled = yield* executeTool(registry, call("patch", { patchText: patch }, "call-patch-clean"))
+              expect(settled.status).toBe("completed")
+              if (settled.status !== "completed") return
+              expect(settled.metadata?.diagnostics).toEqual({ "clean.fake": [], "gone.fake": [] })
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("patch returns diagnostics for every changed file", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()

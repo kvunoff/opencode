@@ -294,9 +294,22 @@ export const Plugin = {
               ].join("\n")
               const diagnostics: Record<string, readonly unknown[]> = {}
               for (const change of prepared) {
-                if (change.type === "delete") continue
+                if (change.type === "delete") {
+                  diagnostics[change.target.resource] = []
+                  continue
+                }
                 const target = change.type === "update" && change.moveTarget ? change.moveTarget : change.target
-                if (target.environment.id !== environment.id) continue
+                if (
+                  change.type === "update" &&
+                  change.moveTarget &&
+                  change.moveTarget.resource !== change.target.resource
+                ) {
+                  diagnostics[change.target.resource] = []
+                }
+                if (target.environment.id !== environment.id) {
+                  diagnostics[target.resource] = []
+                  continue
+                }
                 const issues = yield* Diagnostic.collect(lsp, {
                   file: target.absolute,
                   text: formatted.get(FileAccess.key(target)),
@@ -309,10 +322,7 @@ export const Plugin = {
                 // The multi-file patch contract intentionally leaves structured output empty.
                 output: {},
                 content: text,
-                metadata: {
-                  files,
-                  ...(Object.values(diagnostics).some((issues) => issues.length > 0) ? { diagnostics } : {}),
-                },
+                metadata: { files, diagnostics },
               }
             }).pipe(fileMutation.withLock(lockTargets), Effect.mapError(toolFailure("Unable to apply patch")))
           },

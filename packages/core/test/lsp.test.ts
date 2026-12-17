@@ -408,6 +408,74 @@ test("config resolution omits unset env and initialization", () => {
   expect(Object.keys(resolved.fake!)).not.toContain("initialization")
 })
 
+it.live("omits empty initialization options and configuration notifications", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const preparedFile = path.join(location.directory, "prepared.prepared")
+    const emptyFile = path.join(location.directory, "empty-init.empty-init")
+    const preparedLog = path.join(location.directory, "prepared-messages.log")
+    const emptyLog = path.join(location.directory, "empty-messages.log")
+    yield* Effect.promise(() => Promise.all([fs.writeFile(preparedFile, "x"), fs.writeFile(emptyFile, "y")]))
+    const fake = path.resolve(import.meta.dir, "fixture/fake-lsp.mjs")
+    const prepared = attach(
+      { name: "fake-prepared", command: ["fake-prepared"], extensions: [".prepared"] },
+      () =>
+        Effect.succeed({
+          command: [process.execPath, fake, `--message-log=${preparedLog}`],
+        }),
+    )
+    yield* service.transform((editor) => {
+      editor.set(prepared)
+      editor.set({
+        name: "fake-empty-init",
+        command: [process.execPath, fake, `--message-log=${emptyLog}`],
+        extensions: [".empty-init"],
+        initialization: {},
+      })
+    })
+    yield* service.diagnostics({ file: preparedFile, timeoutMs: 1000 })
+    yield* service.diagnostics({ file: emptyFile, timeoutMs: 1000 })
+    const messages = yield* Effect.promise(() =>
+      Promise.all(
+        [preparedLog, emptyLog].map(async (log) => {
+          const lines = (await fs.readFile(log, "utf8")).trim().split("\n").filter(Boolean)
+          return lines.map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+        }),
+      ),
+    )
+    for (const log of messages) {
+      const initialize = log.find((message) => message.method === "initialize")
+      expect(initialize?.params).not.toHaveProperty("initializationOptions")
+      expect(log.some((message) => message.method === "workspace/didChangeConfiguration")).toBe(false)
+    }
+  }),
+)
+
+it.live("enables document pulls for dynamic workspace diagnostic registrations", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "dynamic-workspace-document.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-dynamic-workspace-document",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--dynamic-workspace",
+          "--message=dynamic workspace document diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "dynamic workspace document diagnostic" }])
+  }),
+)
+
 it.live("supports dynamic pull diagnostic registration", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
@@ -1070,6 +1138,115 @@ it.live("clears related pull diagnostics omitted from a later document report", 
     expect(service.diagnosticsAll()[related]).toMatchObject([{ message: "related once diagnostic" }])
     yield* service.diagnostics({ file, timeoutMs: 1000 })
     expect(service.diagnosticsAll()[related]).toBeUndefined()
+  }),
+)
+
+it.live("a clean document report clears cached workspace diagnostics", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "workspace-clean.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-workspace-clean",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--severity=1",
+          "--message=cleared workspace diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })).toMatchObject([
+      { message: "cleared workspace diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "cleared workspace diagnostic" }])
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toEqual([])
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("a clean own document report clears stale related diagnostics", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "related-clean-main.fake")
+    const related = path.join(location.directory, "related-clean.fake")
+    yield* Effect.promise(() => Promise.all([fs.writeFile(file, "x"), fs.writeFile(related, "y")]))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-pull-related-clean",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--severity=1",
+          "--message=stale related diagnostic",
+          `--related-file=${related}`,
+          "--related-clean-own",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "stale related diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[related]).toMatchObject([{ message: "stale related diagnostic" }])
+    expect(yield* service.diagnostics({ file: related, timeoutMs: 1000 })).toEqual([])
+    expect(service.diagnosticsAll()[related]).toBeUndefined()
+  }),
+)
+
+it.live("waits for the primary report when a secondary identifier returns unchanged", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "delayed-unchanged.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-delayed-unchanged",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--identifier-unchanged",
+          "--delay-primary=150",
+          "--message=primary after unchanged",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "primary after unchanged" }])
+  }),
+)
+
+it.live("waits for the primary report when a secondary identifier returns an empty full report", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "delayed-empty.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-delayed-empty",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--identifier-empty",
+          "--delay-primary=150",
+          "--message=primary after empty",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "primary after empty" }])
   }),
 )
 
