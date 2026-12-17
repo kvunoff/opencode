@@ -313,6 +313,7 @@ export const Plugin = {
                   diagnostics[target.resource] = []
                   continue
                 }
+                if (lsp) yield* lsp.invalidate(target.absolute, { close: false })
                 const issues = yield* Diagnostic.collect(lsp, {
                   file: target.absolute,
                   text: formatted.get(FileAccess.key(target)),

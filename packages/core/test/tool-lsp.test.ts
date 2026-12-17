@@ -597,6 +597,109 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("write, patch and edit clear related diagnostics cached by non-matching servers", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const main = path.join(tmp.path, "invalidate-main.fake")
+      const related = path.join(tmp.path, "invalidate-related.go")
+      return Effect.promise(() => Promise.all([fs.writeFile(main, "x"), fs.writeFile(related, "one\n")])).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              const relatedReal = yield* Effect.promise(() => fs.realpath(related))
+              yield* registerFake(
+                lsp,
+                fakeCommand("--pull", `--related-file=${relatedReal}`, "--message=related invalidation problem"),
+              )
+              const cache = () => lsp.diagnostics({ file: main, timeoutMs: 1000 })
+              yield* cache()
+              expect(lsp.diagnosticsAll()[relatedReal]).toMatchObject([{ message: "related invalidation problem" }])
+              const unresolved = yield* lsp.diagnostics({ file: relatedReal, timeoutMs: 1000 }).pipe(
+                Effect.match({
+                  onFailure: (error) => error,
+                  onSuccess: () => undefined,
+                }),
+              )
+              expect(String(unresolved)).toContain("No language server handles")
+              expect(lsp.diagnosticsAll()[relatedReal]).toBeUndefined()
+              yield* cache()
+              expect(lsp.diagnosticsAll()[relatedReal]).toMatchObject([{ message: "related invalidation problem" }])
+
+              const written = yield* executeTool(
+                registry,
+                call("write", { path: "invalidate-related.go", content: "one\n" }, "call-invalidate-write"),
+              )
+              expect(written.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[relatedReal]).toBeUndefined()
+
+              yield* cache()
+              expect(lsp.diagnosticsAll()[relatedReal]).toMatchObject([{ message: "related invalidation problem" }])
+              const patch = [
+                "*** Begin Patch",
+                "*** Update File: invalidate-related.go",
+                "@@",
+                "-one",
+                "+two",
+                "*** End Patch",
+              ].join("\n")
+              const patched = yield* executeTool(
+                registry,
+                call("patch", { patchText: patch }, "call-invalidate-patch"),
+              )
+              expect(patched.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[relatedReal]).toBeUndefined()
+
+              yield* cache()
+              expect(lsp.diagnosticsAll()[relatedReal]).toMatchObject([{ message: "related invalidation problem" }])
+              const edited = yield* executeTool(
+                registry,
+                call("edit", { path: "invalidate-related.go", oldString: "two", newString: "three" }, "call-invalidate-edit"),
+              )
+              expect(edited.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[relatedReal]).toBeUndefined()
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("write clears preopen diagnostics before collecting fresh results", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const file = path.join(tmp.path, "preopen-write.fake")
+      return Effect.promise(() => fs.writeFile(file, "one")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(
+                lsp,
+                fakeCommand(
+                  `--preopen-file=${file}`,
+                  "--preopen-message=stale preopen diagnostic",
+                  "--silent-did-open",
+                  "--severity=1",
+                  "--message=fresh write diagnostic",
+                ),
+              )
+              yield* lsp.touch(file)
+              expect(lsp.diagnosticsAll()[file]).toMatchObject([{ message: "stale preopen diagnostic" }])
+              const written = yield* executeTool(
+                registry,
+                call("write", { path: "preopen-write.fake", content: "two" }, "call-write-preopen"),
+              )
+              expect(written.status).toBe("completed")
+              if (written.status !== "completed") return
+              expect(written.output).toContain("fresh write diagnostic")
+              expect(written.output).not.toContain("stale preopen diagnostic")
+              expect(lsp.diagnosticsAll()[file]).toMatchObject([{ message: "fresh write diagnostic" }])
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("edit returns diagnostics for the committed formatted text", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()

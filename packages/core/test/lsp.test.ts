@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { expect, test } from "bun:test"
+import { expect, setSystemTime, test } from "bun:test"
 import { Effect, Fiber, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
@@ -1043,6 +1043,7 @@ it.live("returns completed document diagnostics without waiting for a hung ident
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--ignore-identifier",
           "--message=fast diagnostic",
         ],
@@ -1069,6 +1070,7 @@ it.live("returns completed workspace diagnostics without waiting for a hung iden
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--dynamic-workspace",
           "--ignore-identifier",
           "--message=fast workspace diagnostic",
@@ -1215,6 +1217,7 @@ it.live("waits for the primary report when a secondary identifier returns unchan
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--identifier-unchanged",
           "--delay-primary=150",
           "--message=primary after unchanged",
@@ -1240,6 +1243,7 @@ it.live("waits for the primary report when a secondary identifier returns an emp
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--identifier-empty",
           "--delay-primary=150",
           "--message=primary after empty",
@@ -1852,6 +1856,7 @@ it.live("keeps late secondary pull results in the cache", () =>
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--identifier-only",
           "--delay-identifier=180",
           "--message=late identifier diagnostic",
@@ -2067,6 +2072,7 @@ it.live("surfaces a late secondary pull failure on the next pull", () =>
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
           "--pull-dynamic",
+          "--pull-dynamic-default",
           "--identifier-only",
           "--error-identifier=textDocument/diagnostic",
           "--delay-identifier=180",
@@ -2139,8 +2145,9 @@ it.live("keeps document diagnostics when a late workspace report omits the file"
         command: [
           process.execPath,
           path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
-          "--workspace=only",
-          "--provider-identifier=eslint",
+          "--pull-dynamic",
+          "--dynamic-workspace",
+          "--pull-dynamic-default",
           "--identifier-only",
           "--delay-workspace-identifier=180",
           "--message=workspace document diagnostic",
@@ -2177,6 +2184,181 @@ it.live("preserves push diagnostics published before the first didOpen", () =>
     )
     yield* service.touch(file)
     expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen push diagnostic" }])
+  }),
+)
+
+it.live("does not resolve waiters with preopen diagnostics before a post-open publish", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "preopen-waiter.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-preopen-waiter",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--preopen-file=${file}`,
+          "--silent-did-open",
+          "--message=preopen waiter diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failure = yield* service.diagnostics({ file, timeoutMs: 150 }).pipe(
+        Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => undefined,
+        }),
+      )
+      expect(String(failure)).toContain("No diagnostics from language server")
+    }
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen waiter diagnostic" }])
+  }),
+)
+
+it.live("expires preopen diagnostics after the freshness window", () =>
+  Effect.ensuring(
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const service = yield* Lsp.Service
+      const file = path.join(location.directory, "preopen-expiry.fake")
+      yield* Effect.sync(() => setSystemTime(new Date("2027-01-01T00:00:00.000Z")))
+      yield* Effect.promise(() => fs.writeFile(file, "x"))
+      yield* service.transform((editor) =>
+        editor.set({
+          name: "fake-preopen-expiry",
+          command: [
+            process.execPath,
+            path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+            `--preopen-file=${file}`,
+            "--silent-did-open",
+            "--message=preopen expiry diagnostic",
+          ],
+          extensions: [".fake"],
+        }),
+      )
+      yield* service.touch(file)
+      expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen expiry diagnostic" }])
+      yield* Effect.sync(() => setSystemTime(new Date("2027-01-01T00:00:06.000Z")))
+      expect(service.diagnosticsAll()[file]).toBeUndefined()
+    }),
+    Effect.sync(() => setSystemTime()),
+  ),
+)
+
+it.live("does not send unlabelled pull requests when a static provider requires its identifier", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "static-identifier-empty.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-static-identifier-empty",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--provider-identifier=eslint",
+          "--require-provider-identifier",
+          "--empty",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toEqual([])
+    expect(yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })).toEqual([])
+  }),
+)
+
+it.live("does not send unlabelled pull requests when a dynamic provider requires its identifier", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "dynamic-identifier-empty.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-dynamic-identifier-empty",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--dynamic-workspace",
+          "--provider-identifier=fake",
+          "--require-provider-identifier",
+          "--empty",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toEqual([])
+    expect(yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })).toEqual([])
+  }),
+)
+
+it.live("does not send unlabelled workspace pull requests when a static provider requires its identifier", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "static-workspace-identifier-empty.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-static-workspace-identifier-empty",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--provider-identifier=eslint",
+          "--require-provider-identifier",
+          "--empty",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })).toEqual([])
+  }),
+)
+
+it.live("does not mask a failed matching server behind another clean server", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "partial-servers.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) => {
+      editor.set({
+        name: "fake-partial-failing",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--error=textDocument/diagnostic",
+        ],
+        extensions: [".fake"],
+      })
+      editor.set({
+        name: "fake-partial-clean",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--empty",
+        ],
+        extensions: [".fake"],
+      })
+    })
+    const failure = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("fake textDocument/diagnostic error")
   }),
 )
 

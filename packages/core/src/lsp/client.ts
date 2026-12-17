@@ -104,6 +104,8 @@ const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
 const MAX_PULL_SCOPES = 512
 const MAX_PULL_ENTRIES = 2048
 const MAX_PULL_CLEARED = 2048
+const MAX_PULL_ERRORS = 2048
+const MAX_PREOPEN_DIAGNOSTICS = 512
 const PREOPEN_PUSH_TTL_MS = 5_000
 const INITIALIZE_TIMEOUT_MS = 45_000
 const SHUTDOWN_GRACE_MS = 300
@@ -260,7 +262,7 @@ export class Client {
   private readonly pullErrors = new Map<string, Map<string, { readonly generation: number; readonly error: unknown }>>()
   private pullClearedAll = 0
   private pullGeneration = 0
-  private readonly published = new Map<string, { at: number; version?: number; preopen?: boolean }>()
+  private readonly preopenDiagnostics = new Map<string, { readonly at: number; readonly diagnostics: unknown[] }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
   private readonly opened = new Map<string, { version: number; text: string }>()
   private readonly registrations = new Map<string, Registration>()
@@ -376,7 +378,7 @@ export class Client {
     this.session = null
     this.pushDiagnostics.clear()
     this.clearPullDiagnostics()
-    this.published.clear()
+    this.preopenDiagnostics.clear()
     this.opened.clear()
     this.registrations.clear()
     this.registrationListeners.clear()
@@ -589,11 +591,17 @@ export class Client {
 
   cachedDiagnostics() {
     const files = new Map<string, unknown[]>()
-    const uris = new Set([...this.pushDiagnostics.keys(), ...this.pullDiagnostics.keys()])
+    this.prunePreopen()
+    const uris = new Set([
+      ...this.pushDiagnostics.keys(),
+      ...this.pullDiagnostics.keys(),
+      ...this.preopenDiagnostics.keys(),
+    ])
     for (const uri of uris) {
       const file = this.fileFromUri(uri)
       if (!file) continue
       const diagnostics = dedupeDiagnostics([
+        ...(this.preopenDiagnostics.get(uri)?.diagnostics ?? []),
         ...(this.pushDiagnostics.get(uri) ?? []),
         ...(this.pullDiagnostics.get(uri) ?? []),
       ])
@@ -791,6 +799,17 @@ export class Client {
     }
   }
 
+  private prunePreopen(now = Date.now()) {
+    for (const [uri, entry] of this.preopenDiagnostics) {
+      if (now - entry.at > PREOPEN_PUSH_TTL_MS) this.preopenDiagnostics.delete(uri)
+    }
+    while (this.preopenDiagnostics.size > MAX_PREOPEN_DIAGNOSTICS) {
+      const oldest = this.preopenDiagnostics.keys().next().value
+      if (oldest === undefined) break
+      this.preopenDiagnostics.delete(oldest)
+    }
+  }
+
   private handlePublishDiagnostics(raw: unknown) {
     const params = record(raw)
     const uri = params?.uri
@@ -802,12 +821,17 @@ export class Client {
     // told apart from a fresh one by payload. Versioned pushes are rejected above, and caches, debounce
     // timers and preopen entries are cleared or aged out across document syncs instead.
     const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
+    if (!open) {
+      const now = Date.now()
+      this.prunePreopen(now)
+      this.preopenDiagnostics.delete(uri)
+      this.preopenDiagnostics.set(uri, { at: now, diagnostics })
+      this.prunePreopen(now)
+      for (const listener of this.diagnosticListeners) listener({ path: uri })
+      return
+    }
+    this.preopenDiagnostics.delete(uri)
     this.pushDiagnostics.set(uri, diagnostics)
-    this.published.set(uri, {
-      at: Date.now(),
-      ...(version !== undefined ? { version } : {}),
-      ...(open ? {} : { preopen: true }),
-    })
     this.armWaiters(uri, diagnostics, version)
     for (const listener of this.diagnosticListeners) listener({ path: uri })
   }
@@ -885,18 +909,6 @@ export class Client {
     const open = this.opened.get(uri)
 
     if (!open) {
-      const published = this.published.get(uri)
-      if (published?.preopen) {
-        if (Date.now() - published.at > PREOPEN_PUSH_TTL_MS) {
-          this.pushDiagnostics.delete(uri)
-          this.published.delete(uri)
-        } else {
-          this.published.set(uri, {
-            at: published.at,
-            ...(published.version !== undefined ? { version: published.version } : {}),
-          })
-        }
-      }
       this.clearPullDiagnostics(uri)
       this.opened.set(uri, { version: 1, text: desired })
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
@@ -919,13 +931,13 @@ export class Client {
     if (reopen) {
       this.opened.set(uri, { version, text: desired })
       this.pushDiagnostics.delete(uri)
-      this.published.delete(uri)
+      this.preopenDiagnostics.delete(uri)
       this.clearPushDebounces(uri)
       this.clearPullDiagnostics(uri)
       this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
       this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
       this.pushDiagnostics.delete(uri)
-      this.published.delete(uri)
+      this.preopenDiagnostics.delete(uri)
       this.clearPushDebounces(uri)
       this.notify({
         jsonrpc: "2.0",
@@ -938,7 +950,7 @@ export class Client {
     }
 
     this.pushDiagnostics.delete(uri)
-    this.published.delete(uri)
+    this.preopenDiagnostics.delete(uri)
     this.clearPushDebounces(uri)
     this.clearPullDiagnostics(uri)
     this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
@@ -981,7 +993,7 @@ export class Client {
     if (
       this.opened.has(uri) ||
       this.pushDiagnostics.has(uri) ||
-      this.published.has(uri) ||
+      this.preopenDiagnostics.has(uri) ||
       this.pullDiagnostics.has(uri) ||
       this.pullErrors.has(uri)
     )
@@ -993,14 +1005,19 @@ export class Client {
     return false
   }
 
-  forget(file: string, deleted = false) {
+  clearFile(file: string) {
     const uri = this.uri(file)
-    const wasOpen = this.opened.delete(uri)
     this.pushDiagnostics.delete(uri)
-    this.published.delete(uri)
+    this.preopenDiagnostics.delete(uri)
     this.clearPushDebounces(uri)
     this.clearPullDiagnostics(uri)
     this.rejectAllWaiters(uri, new Error("Document changed while waiting for diagnostics"))
+  }
+
+  forget(file: string, deleted = false) {
+    const uri = this.uri(file)
+    const wasOpen = this.opened.delete(uri)
+    this.clearFile(file)
     if (!this.session) return
     this.sendWatchedFile(uri, deleted ? FILE_CHANGE_DELETED : FILE_CHANGE_CHANGED)
     if (!wasOpen) return
@@ -1084,13 +1101,44 @@ export class Client {
   }
 
   private pullChannelActive(channel: string) {
-    if (channel === "") return this.staticPull || this.documentPullSupported() || this.workspacePullSupported()
+    if (channel === "") {
+      if (this.staticPull && !this.staticIdentifier) return true
+      for (const registration of this.registrations.values()) {
+        if (registration.method !== "textDocument/diagnostic") continue
+        if (!registration.registerOptions?.identifier) return true
+      }
+      return false
+    }
     if (this.staticPull && channel === this.staticIdentifier) return true
     for (const registration of this.registrations.values()) {
       if (registration.method !== "textDocument/diagnostic") continue
       if (registration.registerOptions?.identifier === channel) return true
     }
     return false
+  }
+
+  private pullRequestKeys(mode: "document" | "workspace") {
+    const keys: Array<{ readonly key: string; readonly identifier?: string; readonly primary?: boolean }> = []
+    const seen = new Set<string>()
+    const add = (key: string, identifier: string | undefined, primary: boolean) => {
+      if (seen.has(key)) return
+      seen.add(key)
+      keys.push({ key, ...(identifier ? { identifier } : {}), ...(primary ? { primary: true } : {}) })
+    }
+    const staticSupported = mode === "document" ? this.staticPull : this.staticPull && this.workspacePull
+    if (staticSupported) add(this.staticIdentifier ?? "", this.staticIdentifier, true)
+    let defaultDynamic = false
+    const identifiers = new Set<string>()
+    for (const registration of this.registrations.values()) {
+      if (registration.method !== "textDocument/diagnostic") continue
+      if (mode === "workspace" && registration.registerOptions?.workspaceDiagnostics !== true) continue
+      const identifier = registration.registerOptions?.identifier
+      if (identifier) identifiers.add(identifier)
+      else defaultDynamic = true
+    }
+    if (defaultDynamic) add("", undefined, !staticSupported)
+    for (const identifier of identifiers) add(identifier, identifier, false)
+    return keys
   }
 
   private prunePullChannels() {
@@ -1128,6 +1176,12 @@ export class Client {
       if (oldest === undefined) break
       this.pullCleared.delete(oldest)
     }
+    while (this.pullErrors.size > MAX_PULL_ERRORS) {
+      const oldest = this.pullErrors.keys().next().value
+      if (oldest === undefined) break
+      this.pullErrors.delete(oldest)
+    }
+    this.prunePreopen()
   }
 
   private recordPullError(uri: string, channel: string, generation: number, error: unknown) {
@@ -1400,6 +1454,8 @@ export class Client {
     // Reinsert so this source is the most recent one when related documents overlap.
     this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "document", channel, uri, generation, diagnostics: next })
+    this.preopenDiagnostics.delete(uri)
+    for (const target of next.keys()) this.preopenDiagnostics.delete(target)
     this.clearPullError(uri, channel)
     this.trimPullCaches()
     return true
@@ -1449,6 +1505,7 @@ export class Client {
     }
     this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "workspace", channel, generation, diagnostics: next })
+    for (const target of next.keys()) this.preopenDiagnostics.delete(target)
     this.clearPullError(uri, channel)
     this.trimPullCaches()
     // A full workspace report covers every document for this provider, so older document reports
@@ -1494,28 +1551,16 @@ export class Client {
 
   private async pullDocumentDiagnostics(uri: string, timeoutMs: number, generation: number) {
     const deadline = Date.now() + timeoutMs
-    const identifiers = new Set<string>()
-    if (this.staticPull && this.staticIdentifier) identifiers.add(this.staticIdentifier)
-    for (const registration of this.registrations.values()) {
-      if (registration.method !== "textDocument/diagnostic") continue
-      if (registration.registerOptions?.identifier) identifiers.add(registration.registerOptions.identifier)
-    }
-    const requests = [
-      {
-        key: "",
-        primary: true,
-        request: this.requestPullDocument(uri, deadline, undefined, this.previousResultId("", uri)),
-      },
-      ...[...identifiers].map((identifier) => ({
-        key: identifier,
-        request: this.requestPullDocument(
-          uri,
-          deadline,
-          identifier,
-          this.previousResultId(identifier, uri),
-        ),
-      })),
-    ]
+    const requests = this.pullRequestKeys("document").map((provider) => ({
+      key: provider.key,
+      ...(provider.primary ? { primary: true } : {}),
+      request: this.requestPullDocument(
+        uri,
+        deadline,
+        provider.identifier,
+        this.previousResultId(provider.key, uri),
+      ),
+    }))
     const late = (
       result:
         | { readonly ok: true; readonly key: string; readonly value: unknown }
@@ -1548,32 +1593,15 @@ export class Client {
   }
 
   private async pullWorkspaceDiagnostics(deadline: number, generation: number, uri: string) {
-    const identifiers = new Set<string>()
-    if (this.workspacePull && this.staticIdentifier) identifiers.add(this.staticIdentifier)
-    for (const registration of this.registrations.values()) {
-      if (
-        registration.method === "textDocument/diagnostic" &&
-        registration.registerOptions?.workspaceDiagnostics === true &&
-        registration.registerOptions.identifier
-      ) {
-        identifiers.add(registration.registerOptions.identifier)
-      }
-    }
-    const requests = [
-      {
-        key: "",
-        primary: true,
-        request: this.requestWorkspaceDiagnostic(deadline, undefined, this.previousWorkspaceResultIds("")),
-      },
-      ...[...identifiers].map((identifier) => ({
-        key: identifier,
-        request: this.requestWorkspaceDiagnostic(
-          deadline,
-          identifier,
-          this.previousWorkspaceResultIds(identifier),
-        ),
-      })),
-    ]
+    const requests = this.pullRequestKeys("workspace").map((provider) => ({
+      key: provider.key,
+      ...(provider.primary ? { primary: true } : {}),
+      request: this.requestWorkspaceDiagnostic(
+        deadline,
+        provider.identifier,
+        this.previousWorkspaceResultIds(provider.key),
+      ),
+    }))
     const late = (
       result:
         | { readonly ok: true; readonly key: string; readonly value: unknown }

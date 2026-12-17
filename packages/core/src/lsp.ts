@@ -41,8 +41,11 @@ export interface Interface extends State.Transformable<Editor> {
   readonly diagnostics: (input: Schema.DiagnosticsInput) => Effect.Effect<readonly Schema.Diagnostic[], Schema.Error>
   /** Cached diagnostics across live language servers, keyed by absolute file path. */
   readonly diagnosticsAll: () => Readonly<Record<string, readonly Schema.Diagnostic[]>>
-  /** Clears cached diagnostics and document state for a removed or renamed file. */
-  readonly invalidate: (file: string, options?: { readonly deleted?: boolean }) => Effect.Effect<void>
+  /** Clears cached diagnostics for a file; `close: false` keeps an open document in sync. */
+  readonly invalidate: (
+    file: string,
+    options?: { readonly deleted?: boolean; readonly close?: boolean },
+  ) => Effect.Effect<void>
   readonly definition: (input: Schema.PositionInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly references: (input: Schema.ReferencesInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly hover: (input: Schema.PositionInput) => Effect.Effect<Schema.Hover | null, Schema.Error>
@@ -671,8 +674,28 @@ const layer = Layer.effect(
         return { successes, failures }
       })
 
+    const clearCache = (
+      file: string,
+      options?: { readonly deleted?: boolean; readonly close?: boolean },
+    ) => {
+      const resolved = paths.resolve(location.directory, file)
+      if (!containsDirectory(location.project.directory, resolved)) return
+      for (const entry of clients.values()) {
+        if (!entry.client.usable || !entry.client.knows(resolved)) continue
+        if (options?.close === false) {
+          entry.client.clearFile(resolved)
+          continue
+        }
+        entry.client.forget(resolved, options?.deleted === true)
+      }
+    }
+
     const diagnostics = Effect.fn("LSP.diagnostics")(function* (input: Schema.DiagnosticsInput) {
-      const list = yield* targets(input.file, { text: input.text })
+      const list = yield* targets(input.file, { text: input.text }).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => clearCache(input.file, { close: false })).pipe(Effect.andThen(Effect.fail(error))),
+        ),
+      )
       const results = yield* runAll(list, (client, target) =>
         client.check(target.file, { text: input.text, timeoutMs: input.timeoutMs, mode: input.mode }),
       )
@@ -682,12 +705,14 @@ const layer = Layer.effect(
       }
       const items = results.successes.flat()
       const seen = new Set<string>()
-      return items.filter((item) => {
+      const merged = items.filter((item) => {
         const key = JSON.stringify(item)
         if (seen.has(key)) return false
         seen.add(key)
         return true
       }) as readonly Schema.Diagnostic[]
+      if (merged.length === 0 && results.failures.length > 0) return yield* Effect.fail(results.failures[0]!)
+      return merged
     })
 
     const reference = (input: Schema.PositionInput, method: string, makeParams: (position: unknown) => unknown) =>
@@ -909,14 +934,9 @@ const layer = Layer.effect(
 
     const invalidate = Effect.fn("LSP.invalidate")(function* (
       file: string,
-      options?: { readonly deleted?: boolean },
+      options?: { readonly deleted?: boolean; readonly close?: boolean },
     ) {
-      const resolved = workspacePath(file)
-      if (!resolved) return
-      for (const entry of clients.values()) {
-        if (!entry.client.usable || !entry.client.knows(resolved)) continue
-        entry.client.forget(resolved, options?.deleted === true)
-      }
+      clearCache(file, options)
     })
 
     const status = () => {

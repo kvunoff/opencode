@@ -66,6 +66,7 @@ export const Plugin = {
               const local = target.environment.id === environment.id
               const written = yield* fileWrite.write(input, context)
               let output = `${written.existed ? "Wrote" : "Created"} file successfully: ${written.resource}`
+              if (lsp && local) yield* lsp.invalidate(written.target, { close: false })
               const issues = local ? yield* Diagnostic.collect(lsp, { file: written.target }) : []
               const block = Diagnostic.report(written.target, issues)
               if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`

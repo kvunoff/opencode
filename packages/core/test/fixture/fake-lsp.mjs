@@ -11,6 +11,7 @@ const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(
 const workspaceMode = value("workspace")
 const pullMode = workspaceMode || flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
 const dynamicWorkspace = flag("dynamic-workspace")
+const dynamicDefault = flag("pull-dynamic-default")
 const lateRegistration = flag("register-late")
 const burst = flag("burst")
 const jsonValue = (name) => {
@@ -51,6 +52,7 @@ const silentDidChange = flag("silent-did-change")
 const silentDidOpen = flag("silent-did-open")
 const silentDidOpenAfterFirst = flag("silent-did-open-after-first")
 const preopenFile = value("preopen-file")
+const preopenMessage = value("preopen-message")
 const identifierOnly = flag("identifier-only")
 const unregisterOnHover = flag("unregister-on-hover")
 const delayIdentifier = Number(value("delay-identifier") ?? 0)
@@ -156,7 +158,7 @@ function handle(message) {
       send({
         jsonrpc: "2.0",
         method: "textDocument/publishDiagnostics",
-        params: { uri, diagnostics: diagnosticsFor(uri) },
+        params: { uri, diagnostics: diagnosticsFor(uri, preopenMessage) },
       })
     }
     respond(message.id, {
@@ -192,6 +194,15 @@ function handle(message) {
               method: "textDocument/diagnostic",
               registerOptions: { identifier: "fake", workspaceDiagnostics: dynamicWorkspace },
             },
+            ...(dynamicDefault
+              ? [
+                  {
+                    id: "pull-default",
+                    method: "textDocument/diagnostic",
+                    registerOptions: { workspaceDiagnostics: dynamicWorkspace },
+                  },
+                ]
+              : []),
           ],
         },
       })

@@ -384,6 +384,9 @@ export const Plugin = {
                 preview && result.resource === target.resource && formatted === replaced
                   ? preview
                   : fileDiff(result.resource, source, formatted)
+              if (lsp && target.environment.id === environment.id) {
+                yield* lsp.invalidate(target.absolute, { close: false })
+              }
               const issues =
                 target.environment.id === environment.id
                   ? yield* Diagnostic.collect(lsp, { file: target.absolute, text: formatted })
