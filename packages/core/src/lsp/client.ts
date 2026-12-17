@@ -838,6 +838,7 @@ export class Client {
 
     // Reopen cycles keep the version increasing, so a late publish from before didClose cannot match the new open.
     const version = open.version + 1
+    this.rejectSupersededWaiters(uri, version)
     const reopen = this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE
     if (reopen) {
       this.opened.set(uri, { version, text: desired })
@@ -856,6 +857,8 @@ export class Client {
       return { uri, version, changed: true }
     }
 
+    this.pushDiagnostics.delete(uri)
+    this.clearPullDiagnostics(uri)
     this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
     this.opened.set(uri, { version, text: desired })
     this.notify({
@@ -870,6 +873,16 @@ export class Client {
       },
     })
     return { uri, version, changed: true }
+  }
+
+  private rejectSupersededWaiters(uri: string, version: number) {
+    const waiters = this.waiters.get(uri)
+    if (!waiters) return
+    for (const waiter of [...waiters]) {
+      if (waiter.expectedVersion === undefined || waiter.expectedVersion >= version) continue
+      this.cancelWaiter(uri, waiter)
+      waiter.reject(new Error("Document changed while waiting for diagnostics"))
+    }
   }
 
   private sendWatchedFile(uri: string, type: number) {

@@ -1486,6 +1486,120 @@ it.live("ignores versioned push diagnostics for an older document version", () =
   }),
 )
 
+it.live("clears cached push diagnostics when a document changes", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "change-push.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-change-push",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--silent-did-change",
+          "--message=stale push diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "stale push diagnostic" },
+    ])
+    const failed = yield* service.diagnostics({ file, text: "two", timeoutMs: 100 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failed)).toContain("No diagnostics from language server")
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+    const retried = yield* service.diagnostics({ file, text: "two", timeoutMs: 100 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(retried)).toContain("No diagnostics from language server")
+  }),
+)
+
+it.live("clears cached pull diagnostics when a document changes", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "change-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-change-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--pull-unchanged",
+          "--severity=1",
+          "--message=stale pull diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "stale pull diagnostic" },
+    ])
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toEqual([])
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("rejects a waiter superseded by a newer document version", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "superseded.fake")
+    const watchLog = path.join(location.directory, "superseded-watch.log")
+    yield* Effect.promise(() => fs.writeFile(file, "zero"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-superseded",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--versioned-push",
+          "--skip-push-version=2",
+          `--watch-log=${watchLog}`,
+          "--message=versioned diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.diagnostics({ file, text: "zero", timeoutMs: 1000 })
+    const first = yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
+    let changed = false
+    for (let attempt = 0; attempt < 100 && !changed; attempt++) {
+      changed = yield* Effect.promise(() =>
+        fs.readFile(watchLog, "utf8").then(
+          (text) => text.trim().split("\n").filter(Boolean).length >= 2,
+          () => false,
+        ),
+      )
+      if (!changed) yield* Effect.sleep("10 millis")
+    }
+    expect(changed).toBe(true)
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "versioned diagnostic" },
+    ])
+    expect(yield* Fiber.join(first)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
+  }),
+)
+
 it.live("ignores late versioned push diagnostics from an earlier open cycle", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

@@ -45,6 +45,9 @@ const providerIdentifier = value("provider-identifier")
 const requireProviderIdentifier = flag("require-provider-identifier")
 const outOfOrderPush = flag("out-of-order-push")
 const lateReopenPush = flag("late-reopen-push")
+const versionedPush = flag("versioned-push")
+const skipPushVersion = value("skip-push-version") ? Number(value("skip-push-version")) : undefined
+const silentDidChange = flag("silent-did-change")
 const delayPrimary = (value("delay-primary") ?? "").split(",").filter(Boolean).map(Number)
 const pullLog = value("pull-log")
 const messageLog = value("message-log")
@@ -236,10 +239,16 @@ function handle(message) {
       }, 20)
       return
     }
+    const version = params.textDocument?.version
+    if (skipPushVersion !== undefined && skipPushVersion === version) return
     send({
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
-      params: { uri: params.textDocument.uri, diagnostics: diagnosticsFor(params.textDocument.uri) },
+      params: {
+        uri: params.textDocument.uri,
+        ...(versionedPush && typeof version === "number" ? { version } : {}),
+        diagnostics: diagnosticsFor(params.textDocument.uri),
+      },
     })
     return
   }
@@ -266,10 +275,17 @@ function handle(message) {
       }
       return
     }
+    if (silentDidChange) return
+    const version = params.textDocument?.version
+    if (skipPushVersion !== undefined && skipPushVersion === version) return
     send({
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
-      params: { uri, diagnostics: diagnosticsFor(uri) },
+      params: {
+        uri,
+        ...(versionedPush && typeof version === "number" ? { version } : {}),
+        diagnostics: diagnosticsFor(uri),
+      },
     })
     return
   }
