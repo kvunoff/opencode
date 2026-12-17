@@ -83,11 +83,23 @@ export function errors(issues: readonly Lsp.Diagnostic[]) {
   return issues.filter((item) => (item.severity ?? 1) === 1)
 }
 
+const ENTITIES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+}
+
+function escapeXml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => ENTITIES[character] ?? character)
+}
+
 export function report(file: string, issues: readonly Lsp.Diagnostic[]) {
   const fatal = errors(issues)
   if (fatal.length === 0) return ""
   const limited = fatal.slice(0, MAX_PER_FILE)
   const more = fatal.length - MAX_PER_FILE
   const suffix = more > 0 ? `\n... and ${more} more` : ""
-  return `<diagnostics file="${file}">\n${limited.map(pretty).join("\n")}${suffix}\n</diagnostics>`
+  return `<diagnostics file="${escapeXml(file)}">\n${limited.map((item) => escapeXml(pretty(item))).join("\n")}${suffix}\n</diagnostics>`
 }

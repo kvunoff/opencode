@@ -48,6 +48,17 @@ const lateReopenPush = flag("late-reopen-push")
 const versionedPush = flag("versioned-push")
 const skipPushVersion = value("skip-push-version") ? Number(value("skip-push-version")) : undefined
 const silentDidChange = flag("silent-did-change")
+const silentDidOpen = flag("silent-did-open")
+const silentDidOpenAfterFirst = flag("silent-did-open-after-first")
+const preopenFile = value("preopen-file")
+const identifierOnly = flag("identifier-only")
+const unregisterOnHover = flag("unregister-on-hover")
+const delayIdentifier = Number(value("delay-identifier") ?? 0)
+const configurationRequest = flag("configuration-request")
+const configurationLog = value("configuration-log")
+const previousResultLog = value("previous-result-log")
+const languageLog = value("language-log")
+const refreshOnHover = flag("refresh-on-hover")
 const delayPrimary = (value("delay-primary") ?? "").split(",").filter(Boolean).map(Number)
 const pullLog = value("pull-log")
 const messageLog = value("message-log")
@@ -55,6 +66,7 @@ const workspaceHide = value("workspace-hide")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
 const reopenPushesScheduled = new Set()
+const didOpenCounts = new Map()
 let registered = false
 let documentPulls = 0
 let primaryDocumentPulls = 0
@@ -120,7 +132,12 @@ function error(id, method) {
 }
 
 function handle(message) {
-  if (message.id !== undefined && message.method === undefined) return
+  if (message.id !== undefined && message.method === undefined) {
+    if (configurationLog && message.id === "config-1") {
+      fs.appendFileSync(configurationLog, `${JSON.stringify(message)}\n`)
+    }
+    return
+  }
   const method = message.method
   const params = message.params ?? {}
   if (messageLog && (method === "initialize" || method === "workspace/didChangeConfiguration")) {
@@ -130,6 +147,14 @@ function handle(message) {
     if (initFailure) {
       fs.appendFileSync(initFailure, "spawned\n")
       process.exit(1)
+    }
+    if (preopenFile) {
+      const uri = pathToFileURL(path.resolve(preopenFile)).href
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri, diagnostics: diagnosticsFor(uri) },
+      })
     }
     respond(message.id, {
       capabilities: {
@@ -170,7 +195,17 @@ function handle(message) {
     }
     return
   }
-  if (method === "initialized") return
+  if (method === "initialized") {
+    if (configurationRequest) {
+      send({
+        jsonrpc: "2.0",
+        id: "config-1",
+        method: "workspace/configuration",
+        params: { items: [{ section: 42 }] },
+      })
+    }
+    return
+  }
   if (method === "textDocument/didOpen") {
     if (crashMarker) {
       if (fs.existsSync(crashMarker)) {
@@ -181,6 +216,10 @@ function handle(message) {
       }
     }
     docs.set(params.textDocument.uri, params.textDocument.text)
+    const opens = (didOpenCounts.get(params.textDocument.uri) ?? 0) + 1
+    didOpenCounts.set(params.textDocument.uri, opens)
+    if (languageLog) fs.appendFileSync(languageLog, `${params.textDocument.languageId}\n`)
+    if (silentDidOpen || (silentDidOpenAfterFirst && opens > 1)) return
     if (pullMode === "dynamic" && lateRegistration && !registered) {
       registered = true
       send({
@@ -303,6 +342,12 @@ function handle(message) {
   }
   if (method === "textDocument/diagnostic") {
     const uri = params.textDocument?.uri
+    if (previousResultLog) {
+      fs.appendFileSync(
+        previousResultLog,
+        `${JSON.stringify({ identifier: params.identifier ?? null, previousResultId: params.previousResultId ?? null })}\n`,
+      )
+    }
     if (hang) return
     const identifier = params.identifier !== undefined
     if (ignoreIdentifier && identifier) return
@@ -339,10 +384,17 @@ function handle(message) {
       : undefined
     const report = {
       kind: "full",
-      items: cleanAfterFirst && documentPulls > 1 ? [] : diagnosticsFor(uri),
+      resultId: "fake-result",
+      items: identifierOnly
+        ? identifier
+          ? diagnosticsFor(uri)
+          : []
+        : cleanAfterFirst && documentPulls > 1
+          ? []
+          : diagnosticsFor(uri),
       ...(relatedDocuments ? { relatedDocuments } : {}),
     }
-    const delay = !identifier && delayPrimary.length > 0 ? primaryDelay() : 0
+    const delay = identifier ? delayIdentifier : !identifier && delayPrimary.length > 0 ? primaryDelay() : 0
     if (delay > 0) {
       setTimeout(() => respond(message.id, report), delay)
       return
@@ -350,6 +402,12 @@ function handle(message) {
     return respond(message.id, report)
   }
   if (method === "workspace/diagnostic") {
+    if (previousResultLog) {
+      fs.appendFileSync(
+        previousResultLog,
+        `${JSON.stringify({ identifier: params.identifier ?? null, previousResultIds: params.previousResultIds ?? [] })}\n`,
+      )
+    }
     if (hang) return
     if (requireProviderIdentifier && params.identifier !== providerIdentifier) return error(message.id, method)
     if (errorMethod === method) return error(message.id, method)
@@ -358,7 +416,7 @@ function handle(message) {
     return respond(message.id, {
       items: [...docs.keys()]
         .filter((uri) => uri !== hidden)
-        .map((uri) => ({ uri, items: diagnosticsFor(uri) })),
+        .map((uri) => ({ uri, resultId: "fake-result", items: diagnosticsFor(uri) })),
     })
   }
   if (errorMethod === method) return error(message.id, method)
@@ -367,7 +425,20 @@ function handle(message) {
   if (method === "textDocument/implementation") {
     return respond(message.id, implementations ?? locationFor(params.textDocument.uri))
   }
-  if (method === "textDocument/hover") return respond(message.id, { contents: "fake hover" })
+  if (method === "textDocument/hover") {
+    if (refreshOnHover) {
+      send({ jsonrpc: "2.0", id: "refresh-1", method: "workspace/diagnostic/refresh" })
+    }
+    if (unregisterOnHover) {
+      send({
+        jsonrpc: "2.0",
+        id: "unregister-1",
+        method: "client/unregisterCapability",
+        params: { unregistrations: [{ id: "pull-1", method: "textDocument/diagnostic" }] },
+      })
+    }
+    return respond(message.id, { contents: "fake hover" })
+  }
   if (method === "textDocument/documentSymbol") {
     return respond(message.id, [
       {

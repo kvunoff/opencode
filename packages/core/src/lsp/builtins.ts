@@ -439,13 +439,13 @@ export function make(services: Services): Schema.Server[] {
   )
   attachRoot(gopls, ({ boundary, directory, exists: check, path: paths }) =>
     Effect.gen(function* () {
-      // V1 picks the nearest go.work, otherwise the project root.
+      // V1 picks the nearest go.work, then falls back to the nearest go.mod/go.sum marker.
       let current = directory
       while (true) {
         if (yield* check(paths.join(current, "go.work"))) return current
-        if (current === boundary) return boundary
+        if (current === boundary) return undefined
         const parent = paths.dirname(current)
-        if (parent === current || !parent.startsWith(boundary)) return boundary
+        if (parent === current || !parent.startsWith(boundary)) return undefined
         current = parent
       }
     }),
@@ -1067,19 +1067,30 @@ export function make(services: Services): Schema.Server[] {
   )
   attachRoot(kotlin, ({ boundary, directory, exists: check, path: paths }) =>
     Effect.gen(function* () {
-      let current = directory
-      const search = Effect.gen(function* () {
-        while (true) {
-          for (const marker of ["settings.gradle.kts", "settings.gradle"]) {
-            if (yield* check(paths.join(current, marker))) return current
+      const search = (markers: readonly string[]) =>
+        Effect.gen(function* () {
+          let current = directory
+          while (true) {
+            for (const marker of markers) {
+              if (yield* check(paths.join(current, marker))) return current
+            }
+            if (current === boundary) return undefined
+            const parent = paths.dirname(current)
+            if (parent === current || !parent.startsWith(boundary)) return undefined
+            current = parent
           }
-          if (current === boundary) return undefined
-          const parent = paths.dirname(current)
-          if (parent === current || !parent.startsWith(boundary)) return undefined
-          current = parent
-        }
-      })
-      return (yield* search) ?? boundary
+        })
+      // V1 searches each marker group in priority order across ancestors: settings, wrapper, build, Maven.
+      for (const markers of [
+        ["settings.gradle.kts", "settings.gradle"],
+        ["gradlew", "gradlew.bat"],
+        ["build.gradle.kts", "build.gradle"],
+        ["pom.xml"],
+      ]) {
+        const found = yield* search(markers)
+        if (found) return found
+      }
+      return undefined
     }),
   )
 

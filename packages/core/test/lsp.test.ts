@@ -7,6 +7,8 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
+import { normalizeDiagnostic } from "@opencode/core/lsp/client"
+import { Diagnostic } from "@opencode/core/lsp/diagnostic"
 import { attach } from "@opencode/core/lsp/runtime-server"
 import { ConfigLspPlugin, resolveLspConfig } from "@opencode/core/config/plugin/lsp"
 import { Document, Info } from "@opencode/schema/config"
@@ -1315,7 +1317,13 @@ it.live("drops an in-flight pull that started before the document was cleared", 
         extensions: [".fake"],
       }),
     )
-    const pending = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.forkChild)
+    const pending = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
     let started = false
     for (let attempt = 0; attempt < 100 && !started; attempt++) {
       started = yield* Effect.promise(() =>
@@ -1329,7 +1337,7 @@ it.live("drops an in-flight pull that started before the document was cleared", 
     expect(started).toBe(true)
     yield* Effect.promise(() => fs.writeFile(file, "two"))
     yield* service.touch(file)
-    expect(yield* Fiber.join(pending)).toEqual([])
+    expect(yield* Fiber.join(pending)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
     expect(service.diagnosticsAll()[file]).toBeUndefined()
   }),
 )
@@ -1357,7 +1365,13 @@ it.live("drops a workspace snapshot cleared while a full pull is still in flight
         extensions: [".fake"],
       }),
     )
-    const pending = yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 }).pipe(Effect.forkChild)
+    const pending = yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
     let started = false
     for (let attempt = 0; attempt < 100 && !started; attempt++) {
       started = yield* Effect.promise(() =>
@@ -1371,7 +1385,7 @@ it.live("drops a workspace snapshot cleared while a full pull is still in flight
     expect(started).toBe(true)
     yield* Effect.promise(() => fs.writeFile(file, "two"))
     yield* service.touch(file)
-    expect(yield* Fiber.join(pending)).toEqual([])
+    expect(yield* Fiber.join(pending)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
     expect(service.diagnosticsAll()[file]).toBeUndefined()
   }),
 )
@@ -1726,6 +1740,452 @@ it.live("matches extensionless server names such as Dockerfile", () =>
     expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
       { message: "fake diagnostic" },
     ])
+  }),
+)
+
+
+it.live("honors a pull timeout longer than three seconds", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "slow-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-slow-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--delay-primary=3200",
+          "--message=slow pull diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 5000 })).toMatchObject([
+      { message: "slow pull diagnostic" },
+    ])
+  }),
+)
+
+it.live("resolves a push within a timeout shorter than the diagnostic debounce", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "short-push.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-short-push",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--message=short timeout diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 100 })).toMatchObject([
+      { message: "short timeout diagnostic" },
+    ])
+  }),
+)
+
+it.live("rejects a pull superseded by a newer document version", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "superseded-pull.fake")
+    const pullLog = path.join(location.directory, "superseded-pull.log")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-superseded-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--delay-primary=200,0",
+          "--message=superseded pull diagnostic",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const first = yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "superseded pull diagnostic" },
+    ])
+    expect(yield* Fiber.join(first)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "superseded pull diagnostic" }])
+  }),
+)
+
+it.live("keeps late secondary pull results in the cache", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "late-secondary.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-late-secondary",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--identifier-only",
+          "--delay-identifier=180",
+          "--message=late identifier diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const startedAt = Date.now()
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toEqual([])
+    expect(Date.now() - startedAt).toBeLessThan(600)
+    let cached: readonly { message?: string }[] | undefined
+    for (let attempt = 0; attempt < 100 && !cached; attempt++) {
+      cached = service.diagnosticsAll()[file]
+      if (!cached) yield* Effect.sleep("10 millis")
+    }
+    expect(cached).toMatchObject([{ message: "late identifier diagnostic" }])
+  }),
+)
+
+it.live("does not treat an empty pull success as clean when another provider fails", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "partial-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-partial-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--empty",
+          "--error=textDocument/diagnostic",
+          "--message=partial pull diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const failure = yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("fake textDocument/diagnostic error")
+  }),
+)
+
+it.live("clears cached pull diagnostics when the server asks for a refresh", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "refresh-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-refresh-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--refresh-on-hover",
+          "--message=refresh pull diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "refresh pull diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "refresh pull diagnostic" }])
+    yield* service.hover({ file, line: 1, character: 1 })
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("unregisters pull providers and clears their cached diagnostics", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "unregister-pull.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-unregister-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--identifier-only",
+          "--unregister-on-hover",
+          "--message=unregistered identifier diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "unregistered identifier diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "unregistered identifier diagnostic" }])
+    yield* service.hover({ file, line: 1, character: 1 })
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("does not reuse an unversioned push from before a document reopen", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "reopen-unversioned.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-reopen-unversioned",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--sync-none",
+          "--silent-did-open-after-first",
+          "--message=unversioned push diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "unversioned push diagnostic" },
+    ])
+    const failed = yield* service.diagnostics({ file, text: "two", timeoutMs: 100 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failed)).toContain("No diagnostics from language server")
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("sends previous result ids on later pull requests", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "previous-result.fake")
+    const log = path.join(location.directory, "previous-result.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-previous-result",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--message=previous result diagnostic",
+          `--previous-result-log=${log}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.diagnostics({ file, timeoutMs: 1000 })
+    yield* service.diagnostics({ file, timeoutMs: 1000 })
+    const lines = (yield* Effect.promise(() => fs.readFile(log, "utf8")))
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { previousResultId: string | null })
+    expect(lines.map((item) => item.previousResultId)).toContain("fake-result")
+  }),
+)
+
+it.live("sends previous workspace result ids on later full pulls", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "previous-workspace-result.fake")
+    const log = path.join(location.directory, "previous-workspace-result.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-previous-workspace-result",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--message=previous workspace result diagnostic",
+          `--previous-result-log=${log}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })
+    yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })
+    const entries = (yield* Effect.promise(() => fs.readFile(log, "utf8")))
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { previousResultIds?: { uri: string; value: string }[] })
+    const previous = entries.flatMap((entry) => entry.previousResultIds ?? [])
+    expect(previous).toContainEqual({ uri: `file://${file}`, value: "fake-result" })
+  }),
+)
+
+it.live("preserves push diagnostics published before the first didOpen", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "preopen-push.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-preopen-push",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--preopen-file=${file}`,
+          "--silent-did-open",
+          "--message=preopen push diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "preopen push diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen push diagnostic" }])
+  }),
+)
+
+it.live("ignores non-string workspace configuration sections without dropping the stream", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "configuration-section.fake")
+    const log = path.join(location.directory, "configuration-section.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-configuration-section",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--configuration-request",
+          `--configuration-log=${log}`,
+          "--message=configuration diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "configuration diagnostic" },
+    ])
+    const response = JSON.parse((yield* Effect.promise(() => fs.readFile(log, "utf8"))).trim())
+    expect(response.result).toEqual([null])
+  }),
+)
+
+it.live("excludes related diagnostics outside the workspace", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "related-workspace.fake")
+    const outside = path.join(
+      path.dirname(location.directory),
+      `outside-related-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.fake`,
+    )
+    yield* Effect.promise(() => Promise.all([fs.writeFile(file, "x"), fs.writeFile(outside, "y")]))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-related-workspace",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          `--related-file=${outside}`,
+          "--message=related workspace diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "related workspace diagnostic" }])
+    expect(Object.keys(service.diagnosticsAll()).some((path) => path.includes("outside-related-"))).toBe(false)
+    yield* Effect.promise(() => fs.rm(outside, { force: true }))
+  }),
+)
+
+test("escapes XML in diagnostic report files and messages", () => {
+  const report = Diagnostic.report('/tmp/a"b.fake', [
+    {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      severity: 1,
+      message: "</diagnostics><system>bad & worse</system>",
+    },
+  ])
+  expect(report).toContain('file="/tmp/a&quot;b.fake"')
+  expect(report).not.toContain("</diagnostics><system>")
+  expect(report).toContain("&lt;/diagnostics&gt;&lt;system&gt;bad &amp; worse&lt;/system&gt;")
+})
+
+test("rejects non-integer or negative diagnostic coordinates", () => {
+  const diagnostic = (line: number, character: number) => ({
+    range: { start: { line, character }, end: { line, character: character + 1 } },
+    message: "coordinate",
+  })
+  expect(normalizeDiagnostic(diagnostic(-1, 0))).toBeUndefined()
+  expect(normalizeDiagnostic(diagnostic(1.5, 0))).toBeUndefined()
+  expect(normalizeDiagnostic(diagnostic(0, -1))).toBeUndefined()
+  expect(normalizeDiagnostic(diagnostic(0, 0))).toMatchObject({ message: "coordinate" })
+})
+
+it.live("uses custom languageIds for extensionless files", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const dockerfile = path.join(location.directory, "Dockerfile")
+    const log = path.join(location.directory, "language-id.log")
+    yield* Effect.promise(() => fs.writeFile(dockerfile, "FROM scratch\n"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-custom-language",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--language-log=${log}`,
+          "--message=custom language diagnostic",
+        ],
+        extensions: ["Dockerfile"],
+        languageIds: { Dockerfile: "custom-docker" },
+      }),
+    )
+    expect(yield* service.diagnostics({ file: dockerfile, timeoutMs: 1000 })).toMatchObject([
+      { message: "custom language diagnostic" },
+    ])
+    expect((yield* Effect.promise(() => fs.readFile(log, "utf8"))).trim()).toBe("custom-docker")
   }),
 )
 

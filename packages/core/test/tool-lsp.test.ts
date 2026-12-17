@@ -478,6 +478,97 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("patch delete clears cached diagnostics for removed files", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const gone = path.join(tmp.path, "gone-other.fake")
+      const main = path.join(tmp.path, "main.fake")
+      return Effect.promise(() => Promise.all([fs.writeFile(gone, "bad"), fs.writeFile(main, "ok")])).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--severity=1", "--message=stale file problem"))
+              const goneReal = yield* Effect.promise(() => fs.realpath(gone))
+              yield* lsp.diagnostics({ file: goneReal, timeoutMs: 1000 })
+              expect(lsp.diagnosticsAll()[goneReal]).toBeDefined()
+              const patch = ["*** Begin Patch", "*** Delete File: gone-other.fake", "*** End Patch"].join("\n")
+              const removed = yield* executeTool(registry, call("patch", { patchText: patch }, "call-delete-diagnostic"))
+              expect(removed.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[goneReal]).toBeUndefined()
+              const written = yield* executeTool(
+                registry,
+                call("write", { path: "main.fake", content: "still good" }, "call-write-after-delete"),
+              )
+              expect(written.status).toBe("completed")
+              if (written.status !== "completed") return
+              expect(written.output).not.toContain("LSP errors detected in other files:")
+              expect(written.output).not.toContain("gone-other.fake")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("patch move clears cached diagnostics for the source path", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const old = path.join(tmp.path, "old-move.fake")
+      return Effect.promise(() => fs.writeFile(old, "bad\n")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--severity=1", "--message=moved file problem"))
+              const oldReal = yield* Effect.promise(() => fs.realpath(old))
+              yield* lsp.diagnostics({ file: oldReal, timeoutMs: 1000 })
+              expect(lsp.diagnosticsAll()[oldReal]).toBeDefined()
+              const patch = [
+                "*** Begin Patch",
+                "*** Update File: old-move.fake",
+                "*** Move to: new-move.fake",
+                "@@",
+                "-bad",
+                "+good",
+                "*** End Patch",
+              ].join("\n")
+              const moved = yield* executeTool(registry, call("patch", { patchText: patch }, "call-move-diagnostic"))
+              expect(moved.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[oldReal]).toBeUndefined()
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("write omits cached diagnostics for missing files", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const missing = path.join(tmp.path, "removed-outside-patch.fake")
+      return Effect.promise(() => Promise.all([fs.writeFile(missing, "x"), fs.writeFile(path.join(tmp.path, "main.fake"), "y")])).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--severity=1", "--message=removed file problem"))
+              const missingReal = yield* Effect.promise(() => fs.realpath(missing))
+              yield* lsp.diagnostics({ file: missingReal, timeoutMs: 1000 })
+              expect(lsp.diagnosticsAll()[missingReal]).toBeDefined()
+              yield* Effect.promise(() => fs.rm(missing, { force: true }))
+              const written = yield* executeTool(
+                registry,
+                call("write", { path: "main.fake", content: "changed" }, "call-write-missing-other"),
+              )
+              expect(written.status).toBe("completed")
+              if (written.status !== "completed") return
+              expect(written.output).not.toContain("LSP errors detected in other files:")
+              expect(written.output).not.toContain("removed-outside-patch.fake")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("edit returns diagnostics for the committed formatted text", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()

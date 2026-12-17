@@ -270,6 +270,115 @@ describe("built-in LSP servers", () => {
     }),
   )
 
+  it.live("gopls falls back to the nearest go.mod when no go.work exists", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const marker = path.join(tmp.path, "gopls-fallback-cwd.log")
+      const sub = path.join(tmp.path, "service")
+      const file = path.join(sub, "main.go")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.mkdir(sub)
+        await fs.writeFile(path.join(sub, "go.mod"), "module example.com/service\n")
+        await fs.writeFile(file, "package main\n")
+        await fs.writeFile(
+          path.join(bin, "gopls"),
+          `#!/bin/sh\necho "$PWD" >> "${marker}"\nexec "${process.execPath}" "${fakeLsp}" "$@"\n`,
+        )
+        await fs.chmod(path.join(bin, "gopls"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:${process.env.PATH ?? ""}` }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              yield* service.diagnostics({ file, timeoutMs: 1000 })
+              const cwd = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim()
+              expect(yield* Effect.promise(() => fs.realpath(cwd))).toBe(
+                yield* Effect.promise(() => fs.realpath(sub)),
+              )
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("kotlin-ls uses build.gradle and pom fallback roots without settings.gradle", () =>
+    withTempDir((tmp) => {
+      const marker = path.join(tmp.path, "kotlin-fallback-cwd.log")
+      const gradle = path.join(tmp.path, "gradle-module")
+      const maven = path.join(tmp.path, "maven-module")
+      const gradleFile = path.join(gradle, "main.kt")
+      const mavenFile = path.join(maven, "main.kt")
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(gradle, { recursive: true })
+          await fs.mkdir(maven, { recursive: true })
+          await fs.writeFile(path.join(gradle, "build.gradle"), "plugins {}\n")
+          await fs.writeFile(path.join(maven, "pom.xml"), "<project/>\n")
+          await fs.writeFile(gradleFile, "fun main() {}\n")
+          await fs.writeFile(mavenFile, "fun main() {}\n")
+        })
+        const service = yield* Lsp.Service
+        yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+        yield* ConfigLspPlugin.Plugin.effect(host())
+        yield* service.diagnostics({ file: gradleFile, timeoutMs: 1000 })
+        yield* service.diagnostics({ file: mavenFile, timeoutMs: 1000 })
+        const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8")))
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+        const cwds = yield* Effect.promise(() => Promise.all(lines.map((line) => fs.realpath(line))))
+        expect(cwds).toEqual(
+          yield* Effect.promise(() =>
+            Promise.all([fs.realpath(gradle), fs.realpath(maven)]),
+          ),
+        )
+      }).pipe(
+        Effect.provide(
+          makeLayer(tmp.path, [
+            doc({
+              lsp: {
+                "kotlin-ls": { command: [process.execPath, fakeLsp, `--cwd-file=${marker}`] },
+              },
+            }),
+          ]),
+        ),
+      )
+    }),
+  )
+
+  it.live("built-in dockerfile server sends the Dockerfile languageId", () =>
+    withTempDir((tmp) => {
+      const bin = path.join(tmp.path, "bin")
+      const log = path.join(tmp.path, "docker-language.log")
+      const file = path.join(tmp.path, "Dockerfile")
+      return Effect.promise(async () => {
+        await fs.mkdir(bin)
+        await fs.writeFile(file, "FROM scratch\n")
+        await fs.writeFile(
+          path.join(bin, "docker-langserver"),
+          `#!/bin/sh\nexec "${process.execPath}" "${fakeLsp}" "--language-log=${log}" "$@"\n`,
+        )
+        await fs.chmod(path.join(bin, "docker-langserver"), 0o755)
+      }).pipe(
+        Effect.andThen(
+          withEnv({ PATH: `${bin}:${process.env.PATH ?? ""}` }, () =>
+            Effect.gen(function* () {
+              const service = yield* Lsp.Service
+              yield* ConfigLspBuiltinsPlugin.Plugin.effect(host())
+              yield* ConfigLspPlugin.Plugin.effect(host())
+              yield* service.diagnostics({ file, timeoutMs: 1000 })
+              expect((yield* Effect.promise(() => fs.readFile(log, "utf8"))).trim()).toBe("dockerfile")
+            }).pipe(Effect.provide(makeLayer(tmp.path, [doc({ lsp: true })]))),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("rust falls back to the project root when no Cargo marker exists", () =>
     withTempDir((tmp) => {
       const bin = path.join(tmp.path, "bin")

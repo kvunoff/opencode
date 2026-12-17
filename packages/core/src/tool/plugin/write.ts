@@ -74,6 +74,10 @@ export const Plugin = {
               for (const [file, list] of Object.entries(all)) {
                 if (file === written.target) continue
                 if (otherCount >= Diagnostic.MAX_PROJECT_DIAGNOSTICS_FILES) break
+                const exists = yield* Environment.exists(environment.files, file).pipe(
+                  Effect.catch(() => Effect.succeed(false)),
+                )
+                if (!exists) continue
                 const other = Diagnostic.report(file, list)
                 if (!other) continue
                 otherCount++

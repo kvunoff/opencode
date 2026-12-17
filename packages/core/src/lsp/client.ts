@@ -1,5 +1,5 @@
 import type { PlatformPath } from "node:path"
-import { encodeFilePath } from "@opencode/util/path"
+import { containsDirectory, encodeFilePath } from "@opencode/util/path"
 import { fileUriPath } from "./uri.js"
 
 export interface Session {
@@ -19,6 +19,8 @@ export interface SpawnInput {
 export interface Options {
   readonly command: readonly string[]
   readonly root: string
+  /** Workspace boundary; diagnostics reported for files outside it are ignored. */
+  readonly workspace?: string
   readonly env?: Record<string, string>
   readonly initialization?: Record<string, unknown>
   readonly refresh?: "reopen" | "change"
@@ -55,6 +57,7 @@ type Waiter = {
   readonly resolve: (value: unknown[]) => void
   readonly reject: (error: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
+  readonly deadline: number
   readonly expectedVersion?: number
   debounceTimer?: ReturnType<typeof setTimeout>
 }
@@ -76,6 +79,7 @@ type Registration = {
 type PullEntry = {
   readonly seq: number
   readonly diagnostics: unknown[]
+  readonly resultId?: string
 }
 
 type PullScope =
@@ -96,14 +100,17 @@ type PullScope =
 const DIAGNOSTICS_DEBOUNCE_MS = 150
 const DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS = 5_000
 const DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS = 10_000
-const DIAGNOSTICS_REQUEST_TIMEOUT_MS = 3_000
 const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
+const MAX_PULL_SCOPES = 512
+const MAX_PULL_ENTRIES = 2048
+const MAX_PULL_CLEARED = 2048
 const INITIALIZE_TIMEOUT_MS = 45_000
 const SHUTDOWN_GRACE_MS = 300
 const RETRY_DELAY_MS = 100
 
 const FILE_CHANGE_CREATED = 1
 const FILE_CHANGE_CHANGED = 2
+const FILE_CHANGE_DELETED = 3
 const TEXT_DOCUMENT_SYNC_INCREMENTAL = 2
 const TEXT_DOCUMENT_SYNC_NONE = 0
 
@@ -153,6 +160,10 @@ function endPosition(text: string) {
   return { line: lines.length - 1, character: lines.at(-1)?.length ?? 0 }
 }
 
+function validCoordinate(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+}
+
 function configurationValue(settings: unknown, section?: string) {
   if (!settings) return null
   if (!section) return settings
@@ -173,10 +184,10 @@ function normalizeDiagnostic(raw: unknown) {
     !range ||
     !start ||
     !end ||
-    typeof start.line !== "number" ||
-    typeof start.character !== "number" ||
-    typeof end.line !== "number" ||
-    typeof end.character !== "number" ||
+    !validCoordinate(start.line) ||
+    !validCoordinate(start.character) ||
+    !validCoordinate(end.line) ||
+    !validCoordinate(end.character) ||
     typeof item.message !== "string"
   )
     return undefined
@@ -225,6 +236,7 @@ export class Client {
   readonly command: readonly string[]
   readonly root: string
   private readonly path: PlatformPath
+  private readonly workspace?: string
   private readonly language: (file: string) => string
   private readonly env: Record<string, string>
   private readonly initializationOptions?: Record<string, unknown>
@@ -246,8 +258,9 @@ export class Client {
   private readonly pullCleared = new Map<string, number>()
   private pullClearedAll = 0
   private pullGeneration = 0
-  private readonly published = new Map<string, { at: number; version?: number }>()
+  private readonly published = new Map<string, { at: number; version?: number; preopen?: boolean }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
+  private readonly transitioning = new Set<string>()
   private readonly opened = new Map<string, { version: number; text: string }>()
   private readonly registrations = new Map<string, Registration>()
   private readonly registrationListeners = new Set<() => void>()
@@ -268,6 +281,7 @@ export class Client {
     this.command = options.command
     this.root = options.root
     this.path = options.path
+    this.workspace = options.workspace
     this.env = options.env ?? {}
     this.initializationOptions =
       options.initialization && Object.keys(options.initialization).length > 0 ? options.initialization : undefined
@@ -312,7 +326,13 @@ export class Client {
       root: this.root,
       env: this.env,
       onStdout: (chunk) => {
-        for (const message of readFrames(this.state, Buffer.from(chunk))) this.handle(message)
+        for (const message of readFrames(this.state, Buffer.from(chunk))) {
+          try {
+            this.handle(message)
+          } catch {
+            // A malformed server message must not kill the stdout fiber.
+          }
+        }
       },
       onStderr: (chunk) => {
         this.stderr = (this.stderr + Buffer.from(chunk).toString()).slice(-2000)
@@ -357,6 +377,7 @@ export class Client {
     this.clearPullDiagnostics()
     this.published.clear()
     this.opened.clear()
+    this.transitioning.clear()
     this.registrations.clear()
     this.registrationListeners.clear()
     this.diagnosticListeners.clear()
@@ -479,8 +500,8 @@ export class Client {
     const changed = !open || open.text !== text
 
     if (this.pullAvailable(mode)) {
-      await this.syncDocument(file, text)
-      return this.pull(uri, timeoutMs, mode)
+      const synced = await this.syncDocument(file, text)
+      return this.pull(uri, timeoutMs, mode, synced.version)
     }
 
     if (!changed && this.pushDiagnostics.has(uri)) {
@@ -513,7 +534,7 @@ export class Client {
       // The server registered diagnostics after the first check began; query pull now.
       this.cancelWaiter(uri, wait.waiter)
       const remaining = Math.max(1, timeoutMs - Math.max(0, Date.now() - startedAt))
-      return this.pull(uri, remaining, mode)
+      return this.pull(uri, remaining, mode, this.opened.get(uri)?.version)
     } catch (error) {
       registration.cancel()
       this.cancelWaiter(uri, wait.waiter)
@@ -583,6 +604,17 @@ export class Client {
 
   private fileFromUri(uri: string) {
     return fileUriPath(uri, this.path)
+  }
+
+  private inWorkspaceFile(file: string) {
+    if (!this.workspace) return true
+    return containsDirectory(this.workspace, this.path.resolve(this.workspace, file))
+  }
+
+  private inWorkspaceUri(uri: string) {
+    if (!this.workspace) return true
+    const file = fileUriPath(uri, this.path)
+    return file !== undefined && this.inWorkspaceFile(file)
   }
 
   private async positionFile(file: string, line: number, character: number, text?: string) {
@@ -722,34 +754,60 @@ export class Client {
     pending.resolve(message.result)
   }
 
+  private armWaiters(uri: string, diagnostics: unknown[], version: number | undefined) {
+    const waiters = this.waiters.get(uri)
+    if (!waiters) return
+    for (const waiter of [...waiters]) {
+      const matchesVersion =
+        version === undefined || waiter.expectedVersion === undefined || version === waiter.expectedVersion
+      if (!matchesVersion) continue
+      if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
+      // Wait for a short quiet period so rapid follow-up pushes (for example TypeScript's first open)
+      // settle on the newest diagnostics without outliving the waiter's own deadline.
+      const resolveWaiter = () => {
+        this.removeWaiter(uri, waiter)
+        clearTimeout(waiter.timer)
+        if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
+        waiter.resolve(this.pushDiagnostics.get(uri) ?? diagnostics)
+      }
+      const remaining = waiter.deadline - Date.now()
+      if (remaining <= 10) {
+        resolveWaiter()
+        continue
+      }
+      const settle = setTimeout(resolveWaiter, Math.min(DIAGNOSTICS_DEBOUNCE_MS, remaining - 10))
+      ;(settle as { unref?: () => void }).unref?.()
+      waiter.debounceTimer = settle
+    }
+  }
+
+  private clearPushDebounces(uri: string) {
+    const waiters = this.waiters.get(uri)
+    if (!waiters) return
+    for (const waiter of waiters) {
+      if (!waiter.debounceTimer) continue
+      clearTimeout(waiter.debounceTimer)
+      waiter.debounceTimer = undefined
+    }
+  }
+
   private handlePublishDiagnostics(raw: unknown) {
     const params = record(raw)
     const uri = params?.uri
-    if (typeof uri !== "string") return
+    if (typeof uri !== "string" || !this.inWorkspaceUri(uri) || this.transitioning.has(uri)) return
     const version = typeof params?.version === "number" ? params.version : undefined
     const open = this.opened.get(uri)
     if (version !== undefined && version !== open?.version) return
+    // Versionless publishes carry no document version, so they cannot be distinguished from a late publish.
+    // Caches and debounce timers are cleared on every sync to keep pushes scoped to the current document state.
     const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
     this.pushDiagnostics.set(uri, diagnostics)
-    this.published.set(uri, { at: Date.now(), ...(version !== undefined ? { version } : {}) })
-    const waiters = this.waiters.get(uri)
-    if (waiters) {
-      for (const waiter of [...waiters]) {
-        const matchesVersion =
-          version === undefined || waiter.expectedVersion === undefined || version === waiter.expectedVersion
-        if (!matchesVersion) continue
-        // Wait for a short quiet period so rapid follow-up pushes (for example TypeScript's first open)
-        // settle on the newest diagnostics instead of resolving with the first partial list.
-        if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer)
-        const settle = setTimeout(() => {
-          this.removeWaiter(uri, waiter)
-          clearTimeout(waiter.timer)
-          waiter.resolve(this.pushDiagnostics.get(uri) ?? diagnostics)
-        }, DIAGNOSTICS_DEBOUNCE_MS)
-        ;(settle as { unref?: () => void }).unref?.()
-        waiter.debounceTimer = settle
-      }
-    }
+    this.published.set(uri, {
+      at: Date.now(),
+      ...(version !== undefined ? { version } : {}),
+      ...(open ? {} : { preopen: true }),
+    })
+    this.armWaiters(uri, diagnostics, version)
     for (const listener of this.diagnosticListeners) listener({ path: uri })
   }
 
@@ -759,7 +817,10 @@ export class Client {
     let result: unknown = null
     if (method === "workspace/configuration") {
       const items = Array.isArray(params?.items) ? params.items : []
-      result = items.map((item) => configurationValue(this.initializationOptions, record(item)?.section as string | undefined))
+      result = items.map((item) => {
+        const section = record(item)?.section
+        return configurationValue(this.initializationOptions, typeof section === "string" ? section : undefined)
+      })
     } else if (method === "workspace/workspaceFolders") {
       const rootUri = this.uri(this.root)
       result = [{ uri: rootUri, name: this.path.basename(this.root) }]
@@ -788,6 +849,7 @@ export class Client {
             : {}),
         })
       }
+      this.prunePullChannels()
       for (const listener of this.registrationListeners) listener()
       result = null
     } else if (method === "client/unregisterCapability") {
@@ -800,9 +862,11 @@ export class Client {
         const item = record(raw)
         if (item && typeof item.id === "string") this.registrations.delete(item.id)
       }
+      this.prunePullChannels()
       for (const listener of this.registrationListeners) listener()
       result = null
     } else if (method === "workspace/diagnostic/refresh") {
+      this.clearPullDiagnostics()
       result = null
     } else if (method === "workspace/applyEdit") {
       result = { applied: false, failureReason: "OpenCode does not apply server workspace edits" }
@@ -820,7 +884,7 @@ export class Client {
     const open = this.opened.get(uri)
 
     if (!open) {
-      this.pushDiagnostics.delete(uri)
+      const preopen = this.pushDiagnostics.has(uri) && this.published.get(uri)?.preopen === true
       this.clearPullDiagnostics(uri)
       this.opened.set(uri, { version: 1, text: desired })
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
@@ -831,6 +895,16 @@ export class Client {
           textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
         },
       })
+      if (preopen && this.published.get(uri)?.preopen === true) {
+        const published = this.published.get(uri)
+        if (published) {
+          this.published.set(uri, {
+            at: published.at,
+            ...(published.version !== undefined ? { version: published.version } : {}),
+          })
+        }
+        this.armWaiters(uri, this.pushDiagnostics.get(uri) ?? [], 1)
+      }
       return { uri, version: 1, changed: true }
     }
 
@@ -843,10 +917,19 @@ export class Client {
     if (reopen) {
       this.opened.set(uri, { version, text: desired })
       this.pushDiagnostics.delete(uri)
+      this.published.delete(uri)
+      this.clearPushDebounces(uri)
       this.clearPullDiagnostics(uri)
       this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
-      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
+      this.transitioning.add(uri)
+      try {
+        this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
+      } finally {
+        this.transitioning.delete(uri)
+      }
       this.pushDiagnostics.delete(uri)
+      this.published.delete(uri)
+      this.clearPushDebounces(uri)
       this.notify({
         jsonrpc: "2.0",
         method: "textDocument/didOpen",
@@ -858,6 +941,8 @@ export class Client {
     }
 
     this.pushDiagnostics.delete(uri)
+    this.published.delete(uri)
+    this.clearPushDebounces(uri)
     this.clearPullDiagnostics(uri)
     this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
     this.opened.set(uri, { version, text: desired })
@@ -885,6 +970,33 @@ export class Client {
     }
   }
 
+  private rejectAllWaiters(uri: string, error: Error) {
+    const waiters = this.waiters.get(uri)
+    if (!waiters) return
+    for (const waiter of [...waiters]) {
+      this.cancelWaiter(uri, waiter)
+      waiter.reject(error)
+    }
+  }
+
+  forget(file: string, deleted = false) {
+    const uri = this.uri(file)
+    const wasOpen = this.opened.delete(uri)
+    this.pushDiagnostics.delete(uri)
+    this.published.delete(uri)
+    this.clearPushDebounces(uri)
+    this.clearPullDiagnostics(uri)
+    this.rejectAllWaiters(uri, new Error("Document changed while waiting for diagnostics"))
+    if (!this.session) return
+    this.sendWatchedFile(uri, deleted ? FILE_CHANGE_DELETED : FILE_CHANGE_CHANGED)
+    if (!wasOpen) return
+    try {
+      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
+    } catch {
+      // The server may already have exited while the file was removed.
+    }
+  }
+
   private sendWatchedFile(uri: string, type: number) {
     try {
       this.notify({
@@ -898,9 +1010,11 @@ export class Client {
   }
 
   private waitForDiagnostics(uri: string, timeoutMs: number, expectedVersion?: number) {
+    const deadline = Date.now() + timeoutMs
     const waiter: Waiter = {
       resolve: () => {},
       reject: () => {},
+      deadline,
       expectedVersion,
       timer: undefined as unknown as ReturnType<typeof setTimeout>,
     }
@@ -908,7 +1022,7 @@ export class Client {
       const timer = setTimeout(() => {
         this.cancelWaiter(uri, waiter)
         reject(new Error(`No diagnostics from language server within ${timeoutMs}ms`))
-      }, timeoutMs)
+      }, Math.max(0, deadline - Date.now()))
       ;(timer as { unref?: () => void }).unref?.()
       Object.assign(waiter, { resolve, reject, timer })
       this.addWaiter(uri, waiter)
@@ -955,6 +1069,46 @@ export class Client {
     return Math.max(this.pullClearedAll, this.pullCleared.get(uri) ?? 0)
   }
 
+  private pullChannelActive(channel: string) {
+    if (channel === "") return this.staticPull || this.documentPullSupported() || this.workspacePullSupported()
+    if (this.staticPull && channel === this.staticIdentifier) return true
+    for (const registration of this.registrations.values()) {
+      if (registration.method !== "textDocument/diagnostic") continue
+      if (registration.registerOptions?.identifier === channel) return true
+    }
+    return false
+  }
+
+  private prunePullChannels() {
+    let changed = false
+    for (const [key, scope] of this.pullScopes) {
+      if (this.pullChannelActive(scope.channel)) continue
+      this.pullScopes.delete(key)
+      changed = true
+    }
+    if (changed) this.rebuildPullDiagnostics()
+  }
+
+  private trimPullCaches() {
+    while (this.pullScopes.size > MAX_PULL_SCOPES) {
+      const oldest = this.pullScopes.keys().next().value
+      if (oldest === undefined) break
+      this.pullScopes.delete(oldest)
+    }
+    for (const scope of this.pullScopes.values()) {
+      while (scope.diagnostics.size > MAX_PULL_ENTRIES) {
+        const oldest = scope.diagnostics.keys().next().value
+        if (oldest === undefined) break
+        scope.diagnostics.delete(oldest)
+      }
+    }
+    while (this.pullCleared.size > MAX_PULL_CLEARED) {
+      const oldest = this.pullCleared.keys().next().value
+      if (oldest === undefined) break
+      this.pullCleared.delete(oldest)
+    }
+  }
+
   private clearPullDiagnostics(uri?: string) {
     if (uri === undefined) {
       this.pullGeneration++
@@ -973,6 +1127,7 @@ export class Client {
       }
       scope.diagnostics.delete(uri)
     }
+    this.trimPullCaches()
     this.rebuildPullDiagnostics()
   }
 
@@ -1010,7 +1165,13 @@ export class Client {
     }
   }
 
-  private async pull(uri: string, timeoutMs: number, mode: "document" | "full") {
+  private async pull(uri: string, timeoutMs: number, mode: "document" | "full", version?: number) {
+    const superseded = () =>
+      version !== undefined && this.opened.get(uri)?.version !== version
+        ? new Error("Document changed while waiting for diagnostics")
+        : undefined
+    const stale = superseded()
+    if (stale) throw stale
     const deadline = Date.now() + timeoutMs
     const generation = ++this.pullGeneration
     let handled = false
@@ -1019,7 +1180,7 @@ export class Client {
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
     if (workspaceSupported) {
       try {
-        await this.pullWorkspaceDiagnostics(deadline, generation)
+        await this.pullWorkspaceDiagnostics(deadline, generation, uri)
         handled = true
       } catch (error) {
         failure = failure ?? error
@@ -1034,11 +1195,20 @@ export class Client {
       }
     }
     if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
-    return dedupeDiagnostics(this.pullDiagnostics.get(uri) ?? [])
+    const changed = superseded()
+    if (changed) throw changed
+    const diagnostics = dedupeDiagnostics(this.pullDiagnostics.get(uri) ?? [])
+    if (diagnostics.length === 0 && failure !== undefined) throw failure
+    return diagnostics
   }
 
   private async collectPullRequests(
     requests: ReadonlyArray<{ readonly key: string; readonly request: Promise<unknown>; readonly primary?: boolean }>,
+    late?: (
+      result:
+        | { readonly ok: true; readonly key: string; readonly value: unknown }
+        | { readonly ok: false; readonly key: string; readonly error: unknown },
+    ) => void,
   ) {
     return new Promise<{
       successes: Array<{ readonly key: string; readonly value: unknown }>
@@ -1068,7 +1238,10 @@ export class Client {
           (value) => {
             remaining--
             if (request.primary) primaryPending--
-            if (finished) return
+            if (finished) {
+              late?.({ ok: true, key: request.key, value })
+              return
+            }
             successes.push({ key: request.key, value })
             const report = record(value)
             if (report && report.kind !== "unchanged") fullSuccess = true
@@ -1077,7 +1250,10 @@ export class Client {
           (error) => {
             remaining--
             if (request.primary) primaryPending--
-            if (finished) return
+            if (finished) {
+              late?.({ ok: false, key: request.key, error })
+              return
+            }
             failures.push(error)
             maybeFinish()
           },
@@ -1088,66 +1264,99 @@ export class Client {
   }
 
   private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>, generation: number) {
-    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return
+    if (!this.pullChannelActive(channel)) return false
+    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return false
     const workspace = this.pullScopes.get(this.pullScopeKey({ kind: "workspace", channel }))
-    if (workspace && workspace.generation > generation) return
+    if (workspace && workspace.generation > generation) return false
     const key = this.pullScopeKey({ kind: "document", channel }, uri)
     const previous = this.pullScopes.get(key)
-    if (previous && previous.generation > generation) return
+    if (previous && previous.generation > generation) return false
     const previousDiagnostics = previous?.kind === "document" ? previous.diagnostics : undefined
     const next = new Map<string, PullEntry>()
     if (Array.isArray(report.items)) {
-      next.set(uri, { seq: generation, diagnostics: normalizeDiagnostics(report.items) })
+      const resultId = typeof report.resultId === "string" ? report.resultId : undefined
+      next.set(uri, {
+        seq: generation,
+        diagnostics: normalizeDiagnostics(report.items),
+        ...(resultId ? { resultId } : {}),
+      })
     }
     const documents = record(report.relatedDocuments)
     if (documents) {
       for (const [target, raw] of Object.entries(documents)) {
+        if (!this.inWorkspaceUri(target)) continue
         if (generation <= this.pullClearedAt(target)) continue
         const relatedReport = record(raw)
         if (!relatedReport) continue
         if (relatedReport.kind === "unchanged") {
           const previousEntry = previousDiagnostics?.get(target)
           if (previousEntry) {
-            next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+            const resultId =
+              typeof relatedReport.resultId === "string" ? relatedReport.resultId : previousEntry.resultId
+            next.set(target, {
+              seq: generation,
+              diagnostics: previousEntry.diagnostics,
+              ...(resultId ? { resultId } : {}),
+            })
           }
           continue
         }
         if (Array.isArray(relatedReport.items)) {
-          next.set(target, { seq: generation, diagnostics: normalizeDiagnostics(relatedReport.items) })
+          const resultId = typeof relatedReport.resultId === "string" ? relatedReport.resultId : undefined
+          next.set(target, {
+            seq: generation,
+            diagnostics: normalizeDiagnostics(relatedReport.items),
+            ...(resultId ? { resultId } : {}),
+          })
         }
       }
     }
     // Reinsert so this source is the most recent one when related documents overlap.
     this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "document", channel, uri, generation, diagnostics: next })
+    this.trimPullCaches()
+    return true
   }
 
   private updateWorkspacePullScope(channel: string, report: Record<string, unknown>, generation: number) {
-    if (generation <= this.pullClearedAll) return
+    if (!this.pullChannelActive(channel)) return false
+    if (generation <= this.pullClearedAll) return false
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
-    if (previous && previous.generation > generation) return
+    if (previous && previous.generation > generation) return false
     const previousDiagnostics = previous?.kind === "workspace" ? previous.diagnostics : undefined
     const next = new Map<string, PullEntry>()
     if (Array.isArray(report.items)) {
       for (const raw of report.items) {
         const item = record(raw)
         const target = item?.uri
-        if (typeof target !== "string") continue
+        if (typeof target !== "string" || !this.inWorkspaceUri(target)) continue
         if (generation <= this.pullClearedAt(target)) continue
         if (item?.kind === "unchanged") {
           const previousEntry = previousDiagnostics?.get(target)
           if (previousEntry) {
-            next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+            const resultId = typeof item.resultId === "string" ? item.resultId : previousEntry.resultId
+            next.set(target, {
+              seq: generation,
+              diagnostics: previousEntry.diagnostics,
+              ...(resultId ? { resultId } : {}),
+            })
           }
           continue
         }
         if (Array.isArray(item?.items)) {
-          next.set(target, { seq: generation, diagnostics: normalizeDiagnostics(item.items) })
+          const resultId = typeof item?.resultId === "string" ? item.resultId : undefined
+          next.set(target, {
+            seq: generation,
+            diagnostics: normalizeDiagnostics(item.items),
+            ...(resultId ? { resultId } : {}),
+          })
         }
       }
     }
+    this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "workspace", channel, generation, diagnostics: next })
+    this.trimPullCaches()
     // A full workspace report covers every document for this provider, so older document reports
     // from the same provider are stale. A document pull in this same call adds back its own report.
     for (const [otherKey, scope] of this.pullScopes) {
@@ -1160,6 +1369,32 @@ export class Client {
         this.pullScopes.delete(otherKey)
       }
     }
+    return true
+  }
+
+  private previousResultId(channel: string, uri: string) {
+    let current: { readonly seq: number; readonly resultId: string } | undefined
+    for (const scope of this.pullScopes.values()) {
+      if (scope.channel !== channel) continue
+      const entry = scope.diagnostics.get(uri)
+      if (!entry?.resultId || (current && entry.seq <= current.seq)) continue
+      current = { seq: entry.seq, resultId: entry.resultId }
+    }
+    return current?.resultId
+  }
+
+  private previousWorkspaceResultIds(channel: string) {
+    const seen = new Map<string, { readonly seq: number; readonly resultId: string }>()
+    for (const scope of this.pullScopes.values()) {
+      if (scope.channel !== channel) continue
+      for (const [uri, entry] of scope.diagnostics) {
+        if (!entry.resultId) continue
+        const current = seen.get(uri)
+        if (current && current.seq >= entry.seq) continue
+        seen.set(uri, { seq: entry.seq, resultId: entry.resultId })
+      }
+    }
+    return [...seen].map(([uri, entry]) => ({ uri, value: entry.resultId }))
   }
 
   private async pullDocumentDiagnostics(uri: string, timeoutMs: number, generation: number) {
@@ -1171,13 +1406,32 @@ export class Client {
       if (registration.registerOptions?.identifier) identifiers.add(registration.registerOptions.identifier)
     }
     const requests = [
-      { key: "", primary: true, request: this.requestPullDocument(uri, deadline) },
+      {
+        key: "",
+        primary: true,
+        request: this.requestPullDocument(uri, deadline, undefined, this.previousResultId("", uri)),
+      },
       ...[...identifiers].map((identifier) => ({
         key: identifier,
-        request: this.requestPullDocument(uri, deadline, identifier),
+        request: this.requestPullDocument(
+          uri,
+          deadline,
+          identifier,
+          this.previousResultId(identifier, uri),
+        ),
       })),
     ]
-    const settled = await this.collectPullRequests(requests)
+    const late = (
+      result:
+        | { readonly ok: true; readonly key: string; readonly value: unknown }
+        | { readonly ok: false; readonly key: string; readonly error: unknown },
+    ) => {
+      if (!result.ok) return
+      const report = record(result.value)
+      if (!report || report.kind === "unchanged") return
+      if (this.updateDocumentPullScope(result.key, uri, report, generation)) this.rebuildPullDiagnostics()
+    }
+    const settled = await this.collectPullRequests(requests, late)
     if (settled.successes.length > 0) {
       for (const success of settled.successes) {
         const report = record(success.value)
@@ -1186,13 +1440,16 @@ export class Client {
         this.updateDocumentPullScope(success.key, uri, report, generation)
       }
       this.rebuildPullDiagnostics()
+      if (settled.failures.length > 0 && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
+        throw settled.failures[0]
+      }
       return
     }
     const failure = settled.failures[0]
     throw failure ?? new Error("Language server did not return diagnostics")
   }
 
-  private async pullWorkspaceDiagnostics(deadline: number, generation: number) {
+  private async pullWorkspaceDiagnostics(deadline: number, generation: number, uri: string) {
     const identifiers = new Set<string>()
     if (this.workspacePull && this.staticIdentifier) identifiers.add(this.staticIdentifier)
     for (const registration of this.registrations.values()) {
@@ -1205,13 +1462,31 @@ export class Client {
       }
     }
     const requests = [
-      { key: "", primary: true, request: this.requestWorkspaceDiagnostic(deadline) },
+      {
+        key: "",
+        primary: true,
+        request: this.requestWorkspaceDiagnostic(deadline, undefined, this.previousWorkspaceResultIds("")),
+      },
       ...[...identifiers].map((identifier) => ({
         key: identifier,
-        request: this.requestWorkspaceDiagnostic(deadline, identifier),
+        request: this.requestWorkspaceDiagnostic(
+          deadline,
+          identifier,
+          this.previousWorkspaceResultIds(identifier),
+        ),
       })),
     ]
-    const settled = await this.collectPullRequests(requests)
+    const late = (
+      result:
+        | { readonly ok: true; readonly key: string; readonly value: unknown }
+        | { readonly ok: false; readonly key: string; readonly error: unknown },
+    ) => {
+      if (!result.ok) return
+      const report = record(result.value)
+      if (!report) return
+      if (this.updateWorkspacePullScope(result.key, report, generation)) this.rebuildPullDiagnostics()
+    }
+    const settled = await this.collectPullRequests(requests, late)
     if (settled.successes.length === 0) {
       const failure = settled.failures[0]
       throw failure ?? new Error("Language server did not return workspace diagnostics")
@@ -1222,13 +1497,22 @@ export class Client {
       this.updateWorkspacePullScope(success.key, report, generation)
     }
     this.rebuildPullDiagnostics()
+    if (settled.failures.length > 0 && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
+      throw settled.failures[0]
+    }
   }
 
-  private async requestPullDocument(uri: string, deadline: number, identifier?: string) {
+  private async requestPullDocument(
+    uri: string,
+    deadline: number,
+    identifier?: string,
+    previousResultId?: string,
+  ) {
     return this.requestReport(
       "textDocument/diagnostic",
       {
         ...(identifier ? { identifier } : {}),
+        ...(previousResultId ? { previousResultId } : {}),
         textDocument: { uri },
       },
       deadline,
@@ -1236,12 +1520,16 @@ export class Client {
     )
   }
 
-  private async requestWorkspaceDiagnostic(deadline: number, identifier?: string) {
+  private async requestWorkspaceDiagnostic(
+    deadline: number,
+    identifier?: string,
+    previousResultIds: ReadonlyArray<{ readonly uri: string; readonly value: string }> = [],
+  ) {
     return this.requestReport(
       "workspace/diagnostic",
       {
         ...(identifier ? { identifier } : {}),
-        previousResultIds: [],
+        previousResultIds: [...previousResultIds],
       },
       deadline,
     )
@@ -1251,7 +1539,7 @@ export class Client {
     for (;;) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error(`No diagnostics from language server within timeout`)
-      const requestTimeout = Math.min(DIAGNOSTICS_REQUEST_TIMEOUT_MS, remaining)
+      const requestTimeout = Math.max(1, remaining)
       try {
         const result = await this.send(method, params, requestTimeout)
         const report = record(result)

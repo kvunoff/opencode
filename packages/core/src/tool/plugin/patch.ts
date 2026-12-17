@@ -294,7 +294,9 @@ export const Plugin = {
               ].join("\n")
               const diagnostics: Record<string, readonly unknown[]> = {}
               for (const change of prepared) {
+                const localTarget = change.target.environment.id === environment.id
                 if (change.type === "delete") {
+                  if (lsp && localTarget) yield* lsp.invalidate(change.target.absolute, { deleted: true })
                   diagnostics[change.target.resource] = []
                   continue
                 }
@@ -304,6 +306,7 @@ export const Plugin = {
                   change.moveTarget &&
                   change.moveTarget.resource !== change.target.resource
                 ) {
+                  if (lsp && localTarget) yield* lsp.invalidate(change.target.absolute, { deleted: true })
                   diagnostics[change.target.resource] = []
                 }
                 if (target.environment.id !== environment.id) {

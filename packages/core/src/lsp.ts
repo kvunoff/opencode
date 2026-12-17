@@ -40,9 +40,12 @@ export interface Interface extends State.Transformable<Editor> {
   readonly diagnostics: (input: Schema.DiagnosticsInput) => Effect.Effect<readonly Schema.Diagnostic[], Schema.Error>
   /** Cached diagnostics across live language servers, keyed by absolute file path. */
   readonly diagnosticsAll: () => Readonly<Record<string, readonly Schema.Diagnostic[]>>
+  /** Clears cached diagnostics and document state for a removed or renamed file. */
+  readonly invalidate: (file: string, options?: { readonly deleted?: boolean }) => Effect.Effect<void>
   readonly definition: (input: Schema.PositionInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly references: (input: Schema.ReferencesInput) => Effect.Effect<readonly Schema.Location[], Schema.Error>
   readonly hover: (input: Schema.PositionInput) => Effect.Effect<Schema.Hover | null, Schema.Error>
+  /** Raw request sent to the first matching language server. */
   readonly request: (input: Schema.RequestInput) => Effect.Effect<unknown, Schema.Error>
   /** Starts the matching servers and opens the document without waiting for diagnostics. */
   readonly touch: (file: string) => Effect.Effect<void, Schema.Error>
@@ -397,6 +400,21 @@ const layer = Layer.effect(
       return matches(Object.keys(server.languageIds ?? {}))
     }
 
+    const languageId = (server: Schema.Server, file: string) => {
+      const ext = paths.extname(file).toLowerCase()
+      const candidates = [ext, paths.basename(file).toLowerCase()].filter(Boolean)
+      for (const candidate of candidates) {
+        for (const [key, value] of Object.entries(server.languageIds ?? {})) {
+          if (key.toLowerCase() === candidate) return value
+        }
+      }
+      for (const candidate of candidates) {
+        const language = LANGUAGE_EXTENSIONS[candidate]
+        if (language) return language
+      }
+      return ext.slice(1) || "plaintext"
+    }
+
     const resolve = (file: string, options?: { readonly text?: string }) =>
       Effect.gen(function* () {
         const resolved = paths.resolve(location.directory, file)
@@ -531,11 +549,9 @@ const layer = Layer.effect(
           initialization,
           refresh: target.server.refresh,
           timeoutMs: target.server.timeoutMs,
+          workspace: location.project.directory,
           path: paths,
-          language: (input) => {
-            const ext = paths.extname(input).toLowerCase()
-            return target.server.languageIds?.[ext] ?? LANGUAGE_EXTENSIONS[ext] ?? (ext.slice(1) || "plaintext")
-          },
+          language: (input) => languageId(target.server, input),
           readFile,
           spawn,
           onStateChange: changed,
@@ -767,11 +783,14 @@ const layer = Layer.effect(
       return results.successes.flatMap((value) => (Array.isArray(value) ? value : value ? [value] : []))
     })
 
-    const workspaceFile = (uri: string) => {
-      const file = fileUriPath(uri, paths)
-      if (!file) return undefined
+    const workspacePath = (file: string) => {
       const resolved = paths.resolve(location.directory, file)
       return containsDirectory(location.project.directory, resolved) ? resolved : undefined
+    }
+
+    const workspaceFile = (uri: string) => {
+      const file = fileUriPath(uri, paths)
+      return file ? workspacePath(file) : undefined
     }
 
     const workspaceSymbol = Effect.fn("LSP.workspaceSymbol")(function* (input: WorkspaceSymbolInput) {
@@ -865,9 +884,11 @@ const layer = Layer.effect(
       for (const entry of clients.values()) {
         if (!entry.client.usable) continue
         for (const [file, diagnostics] of entry.client.cachedDiagnostics()) {
-          const existing = merged.get(file) ?? []
+          const scoped = workspacePath(file)
+          if (!scoped) continue
+          const existing = merged.get(scoped) ?? []
           existing.push(...(diagnostics as Schema.Diagnostic[]))
-          merged.set(file, existing)
+          merged.set(scoped, existing)
         }
       }
       const result: Record<string, readonly Schema.Diagnostic[]> = {}
@@ -883,6 +904,20 @@ const layer = Layer.effect(
       }
       return result
     }
+
+    const invalidate = Effect.fn("LSP.invalidate")(function* (
+      file: string,
+      options?: { readonly deleted?: boolean },
+    ) {
+      const resolved = workspacePath(file)
+      if (!resolved) return
+      for (const entry of clients.values()) {
+        if (!entry.client.usable) continue
+        if (!matches(entry.server, resolved)) continue
+        if (!containsDirectory(entry.client.root, resolved)) continue
+        entry.client.forget(resolved, options?.deleted === true)
+      }
+    })
 
     const status = () => {
       const now = Date.now()
@@ -927,6 +962,7 @@ const layer = Layer.effect(
       status,
       diagnostics,
       diagnosticsAll,
+      invalidate,
       definition,
       references,
       hover,
