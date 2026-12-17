@@ -510,6 +510,33 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("patch delete clears related diagnostics cached by a non-matching server", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const main = path.join(tmp.path, "related-main.fake")
+      const related = path.join(tmp.path, "related-cache.go")
+      return Effect.promise(() => Promise.all([fs.writeFile(main, "x"), fs.writeFile(related, "y")])).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              const relatedReal = yield* Effect.promise(() => fs.realpath(related))
+              yield* registerFake(
+                lsp,
+                fakeCommand("--pull", `--related-file=${relatedReal}`, "--message=related cache problem"),
+              )
+              yield* lsp.diagnostics({ file: main, timeoutMs: 1000 })
+              expect(lsp.diagnosticsAll()[relatedReal]).toMatchObject([{ message: "related cache problem" }])
+              const patch = ["*** Begin Patch", "*** Delete File: related-cache.go", "*** End Patch"].join("\n")
+              const removed = yield* executeTool(registry, call("patch", { patchText: patch }, "call-delete-related"))
+              expect(removed.status).toBe("completed")
+              expect(lsp.diagnosticsAll()[relatedReal]).toBeUndefined()
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("patch move clears cached diagnostics for the source path", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()
@@ -554,6 +581,7 @@ describe("LSP diagnostics in mutation tools", () => {
               yield* lsp.diagnostics({ file: missingReal, timeoutMs: 1000 })
               expect(lsp.diagnosticsAll()[missingReal]).toBeDefined()
               yield* Effect.promise(() => fs.rm(missing, { force: true }))
+              expect(lsp.diagnosticsAll()[missingReal]).toBeUndefined()
               const written = yield* executeTool(
                 registry,
                 call("write", { path: "main.fake", content: "changed" }, "call-write-missing-other"),

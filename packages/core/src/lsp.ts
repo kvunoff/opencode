@@ -2,6 +2,7 @@ export * as Lsp from "./lsp.js"
 
 import { Lsp as Schema } from "@opencode/schema/lsp"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { existsSync } from "node:fs"
 import { containsDirectory } from "@opencode/util/path"
 import { Cause, Context, Deferred, Duration, Effect, Exit, Layer, Queue, Scope, Stream } from "effect"
 import { ChildProcess } from "effect/process"
@@ -886,6 +887,7 @@ const layer = Layer.effect(
         for (const [file, diagnostics] of entry.client.cachedDiagnostics()) {
           const scoped = workspacePath(file)
           if (!scoped) continue
+          if (environment.local && !existsSync(scoped)) continue
           const existing = merged.get(scoped) ?? []
           existing.push(...(diagnostics as Schema.Diagnostic[]))
           merged.set(scoped, existing)
@@ -912,9 +914,7 @@ const layer = Layer.effect(
       const resolved = workspacePath(file)
       if (!resolved) return
       for (const entry of clients.values()) {
-        if (!entry.client.usable) continue
-        if (!matches(entry.server, resolved)) continue
-        if (!containsDirectory(entry.client.root, resolved)) continue
+        if (!entry.client.usable || !entry.client.knows(resolved)) continue
         entry.client.forget(resolved, options?.deleted === true)
       }
     })

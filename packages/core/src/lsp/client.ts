@@ -104,6 +104,7 @@ const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
 const MAX_PULL_SCOPES = 512
 const MAX_PULL_ENTRIES = 2048
 const MAX_PULL_CLEARED = 2048
+const PREOPEN_PUSH_TTL_MS = 5_000
 const INITIALIZE_TIMEOUT_MS = 45_000
 const SHUTDOWN_GRACE_MS = 300
 const RETRY_DELAY_MS = 100
@@ -256,11 +257,11 @@ export class Client {
   private readonly pullDiagnostics = new Map<string, unknown[]>()
   private readonly pullScopes = new Map<string, PullScope>()
   private readonly pullCleared = new Map<string, number>()
+  private readonly pullErrors = new Map<string, Map<string, { readonly generation: number; readonly error: unknown }>>()
   private pullClearedAll = 0
   private pullGeneration = 0
   private readonly published = new Map<string, { at: number; version?: number; preopen?: boolean }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
-  private readonly transitioning = new Set<string>()
   private readonly opened = new Map<string, { version: number; text: string }>()
   private readonly registrations = new Map<string, Registration>()
   private readonly registrationListeners = new Set<() => void>()
@@ -377,7 +378,6 @@ export class Client {
     this.clearPullDiagnostics()
     this.published.clear()
     this.opened.clear()
-    this.transitioning.clear()
     this.registrations.clear()
     this.registrationListeners.clear()
     this.diagnosticListeners.clear()
@@ -794,12 +794,13 @@ export class Client {
   private handlePublishDiagnostics(raw: unknown) {
     const params = record(raw)
     const uri = params?.uri
-    if (typeof uri !== "string" || !this.inWorkspaceUri(uri) || this.transitioning.has(uri)) return
+    if (typeof uri !== "string" || !this.inWorkspaceUri(uri)) return
     const version = typeof params?.version === "number" ? params.version : undefined
     const open = this.opened.get(uri)
     if (version !== undefined && version !== open?.version) return
-    // Versionless publishes carry no document version, so they cannot be distinguished from a late publish.
-    // Caches and debounce timers are cleared on every sync to keep pushes scoped to the current document state.
+    // Versionless publishes carry no document version: a late publish from an earlier server state cannot be
+    // told apart from a fresh one by payload. Versioned pushes are rejected above, and caches, debounce
+    // timers and preopen entries are cleared or aged out across document syncs instead.
     const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
     this.pushDiagnostics.set(uri, diagnostics)
     this.published.set(uri, {
@@ -884,7 +885,18 @@ export class Client {
     const open = this.opened.get(uri)
 
     if (!open) {
-      const preopen = this.pushDiagnostics.has(uri) && this.published.get(uri)?.preopen === true
+      const published = this.published.get(uri)
+      if (published?.preopen) {
+        if (Date.now() - published.at > PREOPEN_PUSH_TTL_MS) {
+          this.pushDiagnostics.delete(uri)
+          this.published.delete(uri)
+        } else {
+          this.published.set(uri, {
+            at: published.at,
+            ...(published.version !== undefined ? { version: published.version } : {}),
+          })
+        }
+      }
       this.clearPullDiagnostics(uri)
       this.opened.set(uri, { version: 1, text: desired })
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
@@ -895,16 +907,6 @@ export class Client {
           textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
         },
       })
-      if (preopen && this.published.get(uri)?.preopen === true) {
-        const published = this.published.get(uri)
-        if (published) {
-          this.published.set(uri, {
-            at: published.at,
-            ...(published.version !== undefined ? { version: published.version } : {}),
-          })
-        }
-        this.armWaiters(uri, this.pushDiagnostics.get(uri) ?? [], 1)
-      }
       return { uri, version: 1, changed: true }
     }
 
@@ -921,12 +923,7 @@ export class Client {
       this.clearPushDebounces(uri)
       this.clearPullDiagnostics(uri)
       this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
-      this.transitioning.add(uri)
-      try {
-        this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
-      } finally {
-        this.transitioning.delete(uri)
-      }
+      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
       this.pushDiagnostics.delete(uri)
       this.published.delete(uri)
       this.clearPushDebounces(uri)
@@ -977,6 +974,23 @@ export class Client {
       this.cancelWaiter(uri, waiter)
       waiter.reject(error)
     }
+  }
+
+  knows(file: string) {
+    const uri = this.uri(file)
+    if (
+      this.opened.has(uri) ||
+      this.pushDiagnostics.has(uri) ||
+      this.published.has(uri) ||
+      this.pullDiagnostics.has(uri) ||
+      this.pullErrors.has(uri)
+    )
+      return true
+    for (const scope of this.pullScopes.values()) {
+      if (scope.kind === "document" && scope.uri === uri) return true
+      if (scope.diagnostics.has(uri)) return true
+    }
+    return false
   }
 
   forget(file: string, deleted = false) {
@@ -1086,6 +1100,13 @@ export class Client {
       this.pullScopes.delete(key)
       changed = true
     }
+    for (const [uri, channels] of this.pullErrors) {
+      for (const channel of channels.keys()) {
+        if (this.pullChannelActive(channel)) continue
+        channels.delete(channel)
+      }
+      if (channels.size === 0) this.pullErrors.delete(uri)
+    }
     if (changed) this.rebuildPullDiagnostics()
   }
 
@@ -1109,16 +1130,65 @@ export class Client {
     }
   }
 
+  private recordPullError(uri: string, channel: string, generation: number, error: unknown) {
+    if (!this.pullChannelActive(channel)) return
+    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return
+    for (const scope of this.pullScopes.values()) {
+      if (scope.channel !== channel) continue
+      const entry = scope.diagnostics.get(uri)
+      if (entry && entry.seq > generation) return
+    }
+    let channels = this.pullErrors.get(uri)
+    if (!channels) {
+      channels = new Map()
+      this.pullErrors.set(uri, channels)
+    }
+    const current = channels.get(channel)
+    if (current && current.generation > generation) return
+    channels.set(channel, { generation, error })
+  }
+
+  private clearPullError(uri: string, channel: string) {
+    const channels = this.pullErrors.get(uri)
+    if (!channels) return
+    channels.delete(channel)
+    if (channels.size === 0) this.pullErrors.delete(uri)
+  }
+
+  private pullFailure(uri: string) {
+    const channels = this.pullErrors.get(uri)
+    if (!channels) return undefined
+    let latest: { readonly generation: number; readonly error: unknown } | undefined
+    for (const entry of channels.values()) {
+      if (latest && entry.generation <= latest.generation) continue
+      latest = entry
+    }
+    return latest?.error
+  }
+
+  private latestPullEntry(channel: string, uri: string) {
+    let current: { readonly seq: number; readonly entry: PullEntry } | undefined
+    for (const scope of this.pullScopes.values()) {
+      if (scope.channel !== channel) continue
+      const entry = scope.diagnostics.get(uri)
+      if (!entry || (current && entry.seq <= current.seq)) continue
+      current = { seq: entry.seq, entry }
+    }
+    return current?.entry
+  }
+
   private clearPullDiagnostics(uri?: string) {
     if (uri === undefined) {
       this.pullGeneration++
       this.pullClearedAll = this.pullGeneration
       this.pullCleared.clear()
       this.pullScopes.clear()
+      this.pullErrors.clear()
       this.pullDiagnostics.clear()
       return
     }
     this.pullGeneration++
+    this.pullErrors.delete(uri)
     this.pullCleared.set(uri, Math.max(this.pullCleared.get(uri) ?? 0, this.pullGeneration))
     for (const [key, scope] of this.pullScopes) {
       if (scope.kind === "document" && scope.uri === uri) {
@@ -1273,7 +1343,22 @@ export class Client {
     if (previous && previous.generation > generation) return false
     const previousDiagnostics = previous?.kind === "document" ? previous.diagnostics : undefined
     const next = new Map<string, PullEntry>()
-    if (Array.isArray(report.items)) {
+    if (report.kind === "unchanged") {
+      for (const [target, entry] of previousDiagnostics ?? []) {
+        next.set(target, { ...entry, seq: generation })
+      }
+      const previousEntry = next.get(uri) ?? this.latestPullEntry(channel, uri)
+      if (previousEntry) {
+        const resultId = typeof report.resultId === "string" ? report.resultId : previousEntry.resultId
+        next.set(uri, {
+          seq: generation,
+          diagnostics: previousEntry.diagnostics,
+          ...(resultId ? { resultId } : {}),
+        })
+      } else if (typeof report.resultId === "string") {
+        next.set(uri, { seq: generation, diagnostics: [], resultId: report.resultId })
+      }
+    } else if (Array.isArray(report.items)) {
       const resultId = typeof report.resultId === "string" ? report.resultId : undefined
       next.set(uri, {
         seq: generation,
@@ -1289,7 +1374,8 @@ export class Client {
         const relatedReport = record(raw)
         if (!relatedReport) continue
         if (relatedReport.kind === "unchanged") {
-          const previousEntry = previousDiagnostics?.get(target)
+          const previousEntry =
+            next.get(target) ?? previousDiagnostics?.get(target) ?? this.latestPullEntry(channel, target)
           if (previousEntry) {
             const resultId =
               typeof relatedReport.resultId === "string" ? relatedReport.resultId : previousEntry.resultId
@@ -1314,11 +1400,17 @@ export class Client {
     // Reinsert so this source is the most recent one when related documents overlap.
     this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "document", channel, uri, generation, diagnostics: next })
+    this.clearPullError(uri, channel)
     this.trimPullCaches()
     return true
   }
 
-  private updateWorkspacePullScope(channel: string, report: Record<string, unknown>, generation: number) {
+  private updateWorkspacePullScope(
+    channel: string,
+    report: Record<string, unknown>,
+    generation: number,
+    uri: string,
+  ) {
     if (!this.pullChannelActive(channel)) return false
     if (generation <= this.pullClearedAll) return false
     const key = this.pullScopeKey({ kind: "workspace", channel })
@@ -1333,7 +1425,8 @@ export class Client {
         if (typeof target !== "string" || !this.inWorkspaceUri(target)) continue
         if (generation <= this.pullClearedAt(target)) continue
         if (item?.kind === "unchanged") {
-          const previousEntry = previousDiagnostics?.get(target)
+          const previousEntry =
+            previousDiagnostics?.get(target) ?? this.latestPullEntry(channel, target)
           if (previousEntry) {
             const resultId = typeof item.resultId === "string" ? item.resultId : previousEntry.resultId
             next.set(target, {
@@ -1356,15 +1449,17 @@ export class Client {
     }
     this.pullScopes.delete(key)
     this.pullScopes.set(key, { kind: "workspace", channel, generation, diagnostics: next })
+    this.clearPullError(uri, channel)
     this.trimPullCaches()
     // A full workspace report covers every document for this provider, so older document reports
-    // from the same provider are stale. A document pull in this same call adds back its own report.
+    // from the same provider are stale. Same-generation document reports (for example one that
+    // arrived while this secondary workspace request was still in flight) remain valid.
     for (const [otherKey, scope] of this.pullScopes) {
       if (
         otherKey !== key &&
         scope.kind === "document" &&
         scope.channel === channel &&
-        scope.generation <= generation
+        scope.generation < generation
       ) {
         this.pullScopes.delete(otherKey)
       }
@@ -1426,9 +1521,12 @@ export class Client {
         | { readonly ok: true; readonly key: string; readonly value: unknown }
         | { readonly ok: false; readonly key: string; readonly error: unknown },
     ) => {
-      if (!result.ok) return
+      if (!result.ok) {
+        this.recordPullError(uri, result.key, generation, result.error)
+        return
+      }
       const report = record(result.value)
-      if (!report || report.kind === "unchanged") return
+      if (!report) return
       if (this.updateDocumentPullScope(result.key, uri, report, generation)) this.rebuildPullDiagnostics()
     }
     const settled = await this.collectPullRequests(requests, late)
@@ -1436,12 +1534,12 @@ export class Client {
       for (const success of settled.successes) {
         const report = record(success.value)
         if (!report) continue
-        if (report.kind === "unchanged") continue
         this.updateDocumentPullScope(success.key, uri, report, generation)
       }
       this.rebuildPullDiagnostics()
-      if (settled.failures.length > 0 && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
-        throw settled.failures[0]
+      const failure = settled.failures[0] ?? this.pullFailure(uri)
+      if (failure !== undefined && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
+        throw failure
       }
       return
     }
@@ -1481,10 +1579,13 @@ export class Client {
         | { readonly ok: true; readonly key: string; readonly value: unknown }
         | { readonly ok: false; readonly key: string; readonly error: unknown },
     ) => {
-      if (!result.ok) return
+      if (!result.ok) {
+        this.recordPullError(uri, result.key, generation, result.error)
+        return
+      }
       const report = record(result.value)
       if (!report) return
-      if (this.updateWorkspacePullScope(result.key, report, generation)) this.rebuildPullDiagnostics()
+      if (this.updateWorkspacePullScope(result.key, report, generation, uri)) this.rebuildPullDiagnostics()
     }
     const settled = await this.collectPullRequests(requests, late)
     if (settled.successes.length === 0) {
@@ -1494,11 +1595,12 @@ export class Client {
     for (const success of settled.successes) {
       const report = record(success.value)
       if (!report) continue
-      this.updateWorkspacePullScope(success.key, report, generation)
+      this.updateWorkspacePullScope(success.key, report, generation, uri)
     }
     this.rebuildPullDiagnostics()
-    if (settled.failures.length > 0 && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
-      throw settled.failures[0]
+    const failure = settled.failures[0] ?? this.pullFailure(uri)
+    if (failure !== undefined && (this.pullDiagnostics.get(uri)?.length ?? 0) === 0) {
+      throw failure
     }
   }
 

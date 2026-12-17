@@ -2054,6 +2054,108 @@ it.live("sends previous workspace result ids on later full pulls", () =>
   }),
 )
 
+it.live("surfaces a late secondary pull failure on the next pull", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "late-secondary-error.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-late-secondary-error",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull-dynamic",
+          "--identifier-only",
+          "--error-identifier=textDocument/diagnostic",
+          "--delay-identifier=180",
+          "--message=late secondary error diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toEqual([])
+    yield* Effect.sleep("220 millis")
+    const failure = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+    )
+    expect(String(failure)).toContain("fake textDocument/diagnostic error")
+  }),
+)
+
+it.live("applies unchanged pull reports with related updates and result ids", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "unchanged-main.fake")
+    const related = path.join(location.directory, "unchanged-related.fake")
+    const log = path.join(location.directory, "unchanged-related.log")
+    yield* Effect.promise(() => Promise.all([fs.writeFile(file, "x"), fs.writeFile(related, "y")]))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-unchanged-related",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--unchanged-related",
+          `--related-file=${related}`,
+          `--previous-result-log=${log}`,
+          "--message=related pull diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "related pull diagnostic" },
+    ])
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "related pull diagnostic" },
+    ])
+    expect(service.diagnosticsAll()[related]).toMatchObject([{ message: "updated related diagnostic" }])
+    yield* service.diagnostics({ file, timeoutMs: 1000 })
+    const lines = (yield* Effect.promise(() => fs.readFile(log, "utf8")))
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { previousResultId: string | null })
+    expect(lines.at(-1)?.previousResultId).toBe("fake-result-2")
+  }),
+)
+
+it.live("keeps document diagnostics when a late workspace report omits the file", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "late-workspace-document.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-late-workspace-document",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--provider-identifier=eslint",
+          "--identifier-only",
+          "--delay-workspace-identifier=180",
+          "--message=workspace document diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })).toMatchObject([
+      { message: "workspace document diagnostic" },
+    ])
+    yield* Effect.sleep("220 millis")
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "workspace document diagnostic" }])
+  }),
+)
+
 it.live("preserves push diagnostics published before the first didOpen", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
@@ -2073,9 +2175,7 @@ it.live("preserves push diagnostics published before the first didOpen", () =>
         extensions: [".fake"],
       }),
     )
-    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
-      { message: "preopen push diagnostic" },
-    ])
+    yield* service.touch(file)
     expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen push diagnostic" }])
   }),
 )

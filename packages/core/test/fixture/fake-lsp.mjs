@@ -59,6 +59,9 @@ const configurationLog = value("configuration-log")
 const previousResultLog = value("previous-result-log")
 const languageLog = value("language-log")
 const refreshOnHover = flag("refresh-on-hover")
+const errorIdentifier = value("error-identifier")
+const unchangedRelated = flag("unchanged-related")
+const delayWorkspaceIdentifier = Number(value("delay-workspace-identifier") ?? 0)
 const delayPrimary = (value("delay-primary") ?? "").split(",").filter(Boolean).map(Number)
 const pullLog = value("pull-log")
 const messageLog = value("message-log")
@@ -353,6 +356,14 @@ function handle(message) {
     if (ignoreIdentifier && identifier) return
     if (requireProviderIdentifier && params.identifier !== providerIdentifier) return error(message.id, method)
     if (!identifier && pullLog) fs.appendFileSync(pullLog, "primary\n")
+    if (identifier && errorIdentifier === method) {
+      const fail = () => error(message.id, method)
+      if (delayIdentifier > 0) {
+        setTimeout(fail, delayIdentifier)
+        return
+      }
+      return fail()
+    }
     if (errorMethod === method) return error(message.id, method)
     if (identifier && identifierUnchanged) {
       return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
@@ -362,7 +373,11 @@ function handle(message) {
       return respond(message.id, { kind: "full", items: [] })
     }
     if (workspaceMode === "only") {
-      const report = { kind: "full", items: [] }
+      const report = {
+        kind: "full",
+        resultId: "fake-result",
+        items: identifierOnly && identifier ? diagnosticsFor(uri) : [],
+      }
       const delay = !identifier && delayPrimary.length > 0 ? primaryDelay() : 0
       if (delay > 0) {
         setTimeout(() => respond(message.id, report), delay)
@@ -373,6 +388,24 @@ function handle(message) {
     documentPulls++
     if (pullUnchanged && documentPulls > 1) {
       return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
+    }
+    if (unchangedRelated && documentPulls > 1) {
+      const relatedUri = relatedFile ? pathToFileURL(path.resolve(relatedFile)).href : undefined
+      return respond(message.id, {
+        kind: "unchanged",
+        resultId: "fake-result-2",
+        ...(relatedUri
+          ? {
+              relatedDocuments: {
+                [relatedUri]: {
+                  kind: "full",
+                  resultId: "related-2",
+                  items: diagnosticsFor(relatedUri, "updated related diagnostic"),
+                },
+              },
+            }
+          : {}),
+      })
     }
     const relatedDocuments = relatedFile && !(relatedOnce && documentPulls > 1)
       ? {
@@ -411,6 +444,16 @@ function handle(message) {
     if (hang) return
     if (requireProviderIdentifier && params.identifier !== providerIdentifier) return error(message.id, method)
     if (errorMethod === method) return error(message.id, method)
+    const identifier = params.identifier !== undefined
+    if (identifierOnly) {
+      const report = { items: [] }
+      const delay = identifier ? delayWorkspaceIdentifier : 0
+      if (delay > 0) {
+        setTimeout(() => respond(message.id, report), delay)
+        return
+      }
+      return respond(message.id, report)
+    }
     workspacePulls++
     const hidden = workspaceHide && workspacePulls > 1 ? pathToFileURL(path.resolve(workspaceHide)).href : undefined
     return respond(message.id, {
