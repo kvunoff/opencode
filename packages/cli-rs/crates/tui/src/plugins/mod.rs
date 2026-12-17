@@ -13,6 +13,7 @@ pub mod prompt_footer;
 pub mod sidebar_context;
 pub mod sidebar_footer;
 pub mod sidebar_limit;
+pub mod sidebar_lsp;
 pub mod sidebar_mcp;
 pub mod sidebar_todo;
 pub mod stats;

@@ -75,6 +75,31 @@ fn a_failed_mcp_row_opens_its_error() {
 }
 
 #[test]
+fn lsp_status_lists_only_live_servers() {
+    let fake = Fake::new(|seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/experimental/lsp/status") => (
+            200,
+            list(
+                DIRECTORY,
+                json!([
+                    { "name": "typescript", "running": 1, "roots": [{ "root": ".", "state": "connected" }] },
+                    { "name": "gopls", "running": 0, "roots": [{ "root": ".", "state": "error" }] },
+                    { "name": "rust-analyzer", "running": 0 },
+                ]),
+            ),
+        ),
+        _ => support::base(seen, DIRECTORY),
+    });
+    let deps = Deps {
+        config: support::config(support::decode(r#"{ "animations": false }"#)),
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount(170, 30, deps);
+    let screen = h.wait_for_all(&["LSP", "typescript", "gopls", "Running", "Error"]);
+    assert!(!screen.contains("rust-analyzer"), "{screen}");
+}
+
+#[test]
 fn a_fold_survives_a_remount() {
     let h = mount(&[], false);
     h.servers();

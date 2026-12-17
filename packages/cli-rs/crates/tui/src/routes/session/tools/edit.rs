@@ -89,7 +89,8 @@ impl Edit {
             &self.paints,
         );
         children.add(&View::new(cx.app).padding_edge(Edge::Left, 1).padding_edge(Edge::Right, 1).child(&diff));
-        if let Some(errors) = diagnostics::view(cx, props.metadata.get("diagnostics"), &shown.input_path, &self.paints) {
+        if let Some(errors) = diagnostics::view(cx, props.metadata.get("diagnostics"), &shown.input_path, &self.paints)
+        {
             children.add(&errors);
         }
         self.block.show_children(true);

@@ -170,6 +170,19 @@
           }
         ]
       },
+      "lsp-status": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "$ref": "../../../../protocol/openapi.json#/components/schemas/LSP.Status"
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "integrations": {
         "anyOf": [
           {
@@ -4111,6 +4124,25 @@
             },
             "type": {
               "const": "mcp-servers"
+            }
+          },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "location": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LocationRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "lsp-status"
             }
           },
           "required": ["type"]

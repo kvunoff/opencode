@@ -236,11 +236,12 @@ fn a_todo_list_written_in_a_streaming_reply_shows_in_the_sidebar() {
     harness.wait("the list in the sidebar", sidebar);
 }
 
-const SESSION: [&str; 7] = [
+const SESSION: [&str; 8] = [
     "opencode.prompt.footer",
     "opencode.btw",
     "opencode.sidebar.context",
     "opencode.sidebar.limit",
+    "opencode.sidebar.lsp",
     "opencode.sidebar.mcp",
     "opencode.sidebar.todo",
     "opencode.sidebar.footer",

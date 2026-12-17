@@ -483,6 +483,7 @@ export function context(base: Base, carrier: Carrier) {
       agent: listed("agent", ["agent.updated"]),
       command: listed("command", ["command.updated"]),
       integration: collection("integrations"),
+      lsp: { status: collection("lsp-status") },
       mcp: { server: collection("mcp-servers"), resource: none("location.mcp.resource") },
       model: collection("models"),
       provider: collection("providers"),

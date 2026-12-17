@@ -82,12 +82,14 @@ type PullScope =
   | {
       readonly kind: "workspace"
       readonly channel: string
+      readonly generation: number
       readonly diagnostics: Map<string, PullEntry>
     }
   | {
       readonly kind: "document"
       readonly channel: string
       readonly uri: string
+      readonly generation: number
       readonly diagnostics: Map<string, PullEntry>
     }
 
@@ -253,6 +255,7 @@ export class Client {
   private initialized = false
   private staticPull = false
   private workspacePull = false
+  private staticIdentifier: string | undefined
   private syncKind: number | undefined
   private dead = false
   private disposed = false
@@ -428,8 +431,11 @@ export class Client {
           this.initializationTimeoutMs,
         )
         const capabilities = record(record(result)?.capabilities) as ServerCapabilities | undefined
+        const provider = record(capabilities?.diagnosticProvider)
         this.staticPull = Boolean(capabilities?.diagnosticProvider)
-        this.workspacePull = record(capabilities?.diagnosticProvider)?.workspaceDiagnostics === true
+        this.workspacePull = provider?.workspaceDiagnostics === true
+        this.staticIdentifier =
+          typeof provider?.identifier === "string" && provider.identifier.length > 0 ? provider.identifier : undefined
         this.syncKind = getSyncKind(capabilities)
         this.initialized = true
         this.notify({ jsonrpc: "2.0", method: "initialized", params: {} })
@@ -1058,8 +1064,11 @@ export class Client {
   }
 
   private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>, generation: number) {
+    const workspace = this.pullScopes.get(this.pullScopeKey({ kind: "workspace", channel }))
+    if (workspace && workspace.generation > generation) return
     const key = this.pullScopeKey({ kind: "document", channel }, uri)
     const previous = this.pullScopes.get(key)
+    if (previous && previous.generation > generation) return
     const previousDiagnostics = previous?.kind === "document" ? previous.diagnostics : undefined
     const next = new Map<string, PullEntry>()
     if (Array.isArray(report.items)) {
@@ -1082,12 +1091,13 @@ export class Client {
     }
     // Reinsert so this source is the most recent one when related documents overlap.
     this.pullScopes.delete(key)
-    this.pullScopes.set(key, { kind: "document", channel, uri, diagnostics: next })
+    this.pullScopes.set(key, { kind: "document", channel, uri, generation, diagnostics: next })
   }
 
   private updateWorkspacePullScope(channel: string, report: Record<string, unknown>, generation: number) {
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
+    if (previous && previous.generation > generation) return
     const previousDiagnostics = previous?.kind === "workspace" ? previous.diagnostics : undefined
     const next = new Map<string, PullEntry>()
     if (Array.isArray(report.items)) {
@@ -1105,11 +1115,16 @@ export class Client {
         }
       }
     }
-    this.pullScopes.set(key, { kind: "workspace", channel, diagnostics: next })
+    this.pullScopes.set(key, { kind: "workspace", channel, generation, diagnostics: next })
     // A full workspace report covers every document for this provider, so older document reports
     // from the same provider are stale. A document pull in this same call adds back its own report.
     for (const [otherKey, scope] of this.pullScopes) {
-      if (otherKey !== key && scope.kind === "document" && scope.channel === channel) {
+      if (
+        otherKey !== key &&
+        scope.kind === "document" &&
+        scope.channel === channel &&
+        scope.generation <= generation
+      ) {
         this.pullScopes.delete(otherKey)
       }
     }
@@ -1117,18 +1132,15 @@ export class Client {
 
   private async pullDocumentDiagnostics(uri: string, timeoutMs: number, generation: number) {
     const deadline = Date.now() + timeoutMs
-    const identifiers = [
-      ...new Set(
-        [...this.registrations.values()]
-          .filter((registration) => registration.method === "textDocument/diagnostic")
-          .flatMap((registration) =>
-            registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [],
-          ),
-      ),
-    ]
+    const identifiers = new Set<string>()
+    if (this.staticPull && this.staticIdentifier) identifiers.add(this.staticIdentifier)
+    for (const registration of this.registrations.values()) {
+      if (registration.method !== "textDocument/diagnostic") continue
+      if (registration.registerOptions?.identifier) identifiers.add(registration.registerOptions.identifier)
+    }
     const requests = [
       { key: "", primary: true, request: this.requestPullDocument(uri, deadline) },
-      ...identifiers.map((identifier) => ({
+      ...[...identifiers].map((identifier) => ({
         key: identifier,
         request: this.requestPullDocument(uri, deadline, identifier),
       })),
@@ -1149,22 +1161,20 @@ export class Client {
   }
 
   private async pullWorkspaceDiagnostics(deadline: number, generation: number) {
-    const identifiers = [
-      ...new Set(
-        [...this.registrations.values()]
-          .filter(
-            (registration) =>
-              registration.method === "textDocument/diagnostic" &&
-              registration.registerOptions?.workspaceDiagnostics === true,
-          )
-          .flatMap((registration) =>
-            registration.registerOptions?.identifier ? [registration.registerOptions.identifier] : [],
-          ),
-      ),
-    ]
+    const identifiers = new Set<string>()
+    if (this.workspacePull && this.staticIdentifier) identifiers.add(this.staticIdentifier)
+    for (const registration of this.registrations.values()) {
+      if (
+        registration.method === "textDocument/diagnostic" &&
+        registration.registerOptions?.workspaceDiagnostics === true &&
+        registration.registerOptions.identifier
+      ) {
+        identifiers.add(registration.registerOptions.identifier)
+      }
+    }
     const requests = [
       { key: "", primary: true, request: this.requestWorkspaceDiagnostic(deadline) },
-      ...identifiers.map((identifier) => ({
+      ...[...identifiers].map((identifier) => ({
         key: identifier,
         request: this.requestWorkspaceDiagnostic(deadline, identifier),
       })),

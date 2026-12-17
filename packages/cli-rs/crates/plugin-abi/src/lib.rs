@@ -62,8 +62,8 @@ pub use serde;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use types::{
-    IntegrationInfo, McpServer, ModelInfo, ModelRef, ProviderInfo, SessionInfo, SessionMessageInfo, UsageLimitsInfo,
-    V2Event, VcsInfo,
+    IntegrationInfo, LSPStatus, McpServer, ModelInfo, ModelRef, ProviderInfo, SessionInfo, SessionMessageInfo,
+    UsageLimitsInfo, V2Event, VcsInfo,
 };
 
 /// The major version: changes only with a deliberate breaking change, and a major the host does not serve refuses the
@@ -1655,6 +1655,10 @@ pub enum HostRequest {
     McpServers {
         location: Option<LocationRef>,
     },
+    /// [`Read::lsp_status`].
+    LspStatus {
+        location: Option<LocationRef>,
+    },
     /// [`Read::integrations`].
     Integrations {
         location: Option<LocationRef>,
@@ -2685,6 +2689,10 @@ pub trait Read {
     fn mcp_servers(&self, _location: Option<&LocationRef>) -> Option<std::sync::Arc<[McpServer]>> {
         None
     }
+    /// The LSP servers of `location` (where the TUI works for `None`); `None` while they are not loaded.
+    fn lsp_status(&self, _location: Option<&LocationRef>) -> Option<std::sync::Arc<[LSPStatus]>> {
+        None
+    }
     /// The integrations of `location` (where the TUI works for `None`); `None` while they are not loaded.
     fn integrations(&self, _location: Option<&LocationRef>) -> Option<std::sync::Arc<[IntegrationInfo]>> {
         None
@@ -3163,6 +3171,10 @@ impl Read for HostHandle {
 
     fn mcp_servers(&self, location: Option<&LocationRef>) -> Option<std::sync::Arc<[McpServer]>> {
         self.read::<Vec<_>>(&HostRequest::McpServers { location: location.cloned() }).map(Into::into)
+    }
+
+    fn lsp_status(&self, location: Option<&LocationRef>) -> Option<std::sync::Arc<[LSPStatus]>> {
+        self.read::<Vec<_>>(&HostRequest::LspStatus { location: location.cloned() }).map(Into::into)
     }
 
     fn integrations(&self, location: Option<&LocationRef>) -> Option<std::sync::Arc<[IntegrationInfo]>> {

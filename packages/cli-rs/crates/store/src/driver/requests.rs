@@ -851,6 +851,7 @@ impl Data {
             Catalog::Agent,
             Catalog::Command,
             Catalog::Integration,
+            Catalog::LspStatus,
             Catalog::McpServer,
             Catalog::McpResource,
             Catalog::Model,
@@ -1052,6 +1053,10 @@ async fn load(
         Catalog::Integration => {
             let response = client.integration_list(&IntegrationListInput { location: query }).await?;
             ((&response.location).into(), Loaded::Integration(response.data.into()))
+        }
+        Catalog::LspStatus => {
+            let response = client.experimental_lsp_status(&ExperimentalLspStatusInput { location: query }).await?;
+            ((&response.location).into(), Loaded::LspStatus(response.data.into()))
         }
         Catalog::McpServer => {
             let response = client.mcp_list(&McpListInput { location: query }).await?;

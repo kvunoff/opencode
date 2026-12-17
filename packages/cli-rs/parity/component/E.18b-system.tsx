@@ -71,6 +71,7 @@ const BUILTINS = [
   "opencode.btw",
   "opencode.sidebar.context",
   "opencode.sidebar.limit",
+  "opencode.sidebar.lsp",
   "opencode.sidebar.mcp",
   "opencode.sidebar.todo",
   "opencode.sidebar.footer",

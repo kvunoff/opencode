@@ -1250,6 +1250,98 @@ it.live("waits for the primary report when a secondary identifier returns an emp
   }),
 )
 
+it.live("keeps newer diagnostics when overlapping pulls settle out of order", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "overlap.fake")
+    const pullLog = path.join(location.directory, "overlap-pull.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-overlap",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--severity=1",
+          "--message=overlap diagnostic",
+          "--clean-after-first",
+          "--delay-primary=150,0",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const first = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.forkChild)
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    const second = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(second).toEqual([])
+    expect(yield* Fiber.join(first)).toEqual([])
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("sends the static diagnosticProvider identifier on document pulls", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "static-identifier.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-static-identifier",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--provider-identifier=eslint",
+          "--require-provider-identifier",
+          "--message=static identifier diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "static identifier diagnostic" }])
+  }),
+)
+
+it.live("sends the static diagnosticProvider identifier on workspace pulls", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "static-workspace-identifier.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-static-workspace-identifier",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--provider-identifier=eslint",
+          "--require-provider-identifier",
+          "--message=static workspace identifier diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const diagnostics = yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 })
+    expect(diagnostics).toMatchObject([{ message: "static workspace identifier diagnostic" }])
+  }),
+)
+
 it.live("records a changed watched-file event when reopening an edited document", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

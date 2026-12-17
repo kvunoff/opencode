@@ -351,6 +351,17 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
         Spec::new("debug", "Debugging and troubleshooting tools").commands(&[
             Spec::new("agents", "List all agents").globals(SERVER_FLAGS),
             Spec::new("config", "List configuration sources").globals(SERVER_FLAGS),
+            Spec::new("lsp", "Inspect language servers").globals(SERVER_FLAGS).commands(&[
+                Spec::new("status", "Show LSP server status"),
+                Spec::new("diagnostics", "Get diagnostics for a file").params(&[Param::Arg(arg(
+                    "file",
+                    "Absolute path or path relative to the current directory",
+                ))]),
+                Spec::new("symbols", "Search workspace symbols").params(&[
+                    Param::Arg(arg("query", "Symbol query")),
+                    Param::Flag(string("file", "File used to select and start the language server").alias(&["f"])),
+                ]),
+            ]),
             Spec::new("heap-dump", "Write a heap snapshot of the running server and print its path")
                 .globals(&[SERVER])
                 .params(&[Param::Flag(string(
@@ -712,8 +723,32 @@ pub struct DebugArgs {
 pub enum DebugCommand {
     Agents,
     Config,
+    Lsp(LspArgs),
     HeapDump(HeapDumpArgs),
     Paths(PathsArgs),
+}
+
+#[derive(Debug)]
+pub struct LspArgs {
+    pub command: Option<LspCommand>,
+}
+
+#[derive(Debug)]
+pub enum LspCommand {
+    Status,
+    Diagnostics(LspDiagnosticsArgs),
+    Symbols(LspSymbolsArgs),
+}
+
+#[derive(Debug)]
+pub struct LspDiagnosticsArgs {
+    pub file: String,
+}
+
+#[derive(Debug)]
+pub struct LspSymbolsArgs {
+    pub query: String,
+    pub file: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1055,6 +1090,17 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
                 [] => None,
                 ["agents"] => Some(DebugCommand::Agents),
                 ["config"] => Some(DebugCommand::Config),
+                ["lsp", rest @ ..] => Some(DebugCommand::Lsp(LspArgs {
+                    command: match rest {
+                        [] => None,
+                        ["status"] => Some(LspCommand::Status),
+                        ["diagnostics"] => Some(LspCommand::Diagnostics(LspDiagnosticsArgs { file: v.text("file") })),
+                        ["symbols"] => {
+                            Some(LspCommand::Symbols(LspSymbolsArgs { query: v.text("query"), file: v.string("file") }))
+                        }
+                        _ => None,
+                    },
+                })),
                 ["heap-dump"] => Some(DebugCommand::HeapDump(HeapDumpArgs { directory: v.string("directory") })),
                 _ => Some(DebugCommand::Paths(PathsArgs {
                     name: v.string("name").map(|name| PathName::from_choice(&name)),

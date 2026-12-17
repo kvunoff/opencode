@@ -208,6 +208,9 @@ pub(crate) fn handle(ctx: &mut Ctx, request: HostRequest) -> Result<serde_json::
         HostRequest::McpServers { location } => {
             return read(ctx, &mut |read| serde_json::to_value(read.mcp_servers(location.as_ref()).as_deref()));
         }
+        HostRequest::LspStatus { location } => {
+            return read(ctx, &mut |read| serde_json::to_value(read.lsp_status(location.as_ref()).as_deref()));
+        }
         HostRequest::Integrations { location } => {
             return read(ctx, &mut |read| serde_json::to_value(read.integrations(location.as_ref()).as_deref()));
         }
@@ -439,6 +442,7 @@ fn effect(request: &HostRequest) -> bool {
         | HostRequest::UtcOffset { .. }
         | HostRequest::Measure { .. }
         | HostRequest::McpServers { .. }
+        | HostRequest::LspStatus { .. }
         | HostRequest::Integrations { .. }
         | HostRequest::Vcs { .. }
         | HostRequest::Route

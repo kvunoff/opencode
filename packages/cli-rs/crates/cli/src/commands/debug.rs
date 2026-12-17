@@ -1,6 +1,9 @@
 use opencode_api::client::Client;
 use opencode_api::error::Error as ApiError;
-use opencode_api::generated::types::{AgentListInput, ConfigGetInput, DebugHeapDumpInput};
+use opencode_api::generated::types::{
+    AgentListInput, ConfigGetInput, DebugHeapDumpInput, ExperimentalLspDiagnosticsInput, ExperimentalLspStatusInput,
+    ExperimentalLspWorkspaceSymbolInput,
+};
 use opencode_api::transport::{Reqwest, Transport};
 use opencode_local::channel::Channels;
 use opencode_local::paths::Paths;
@@ -16,7 +19,9 @@ use std::sync::{Arc, LazyLock};
 
 use super::Context;
 use super::client::{block_on, connect, here, locale_compare, pretty};
-use crate::args::{DebugArgs, DebugCommand, HeapDumpArgs, PathName, PathsArgs};
+use crate::args::{
+    DebugArgs, DebugCommand, HeapDumpArgs, LspArgs, LspCommand, LspDiagnosticsArgs, LspSymbolsArgs, PathName, PathsArgs,
+};
 use crate::output::{Exit, print};
 
 pub fn run(context: &Context, args: &DebugArgs) -> error::Result<()> {
@@ -24,9 +29,55 @@ pub fn run(context: &Context, args: &DebugArgs) -> error::Result<()> {
         None => crate::help::print(&["debug"]),
         Some(DebugCommand::Agents) => agents(context),
         Some(DebugCommand::Config) => config(context),
+        Some(DebugCommand::Lsp(args)) => lsp(context, args),
         Some(DebugCommand::HeapDump(args)) => heap_dump(context, args),
         Some(DebugCommand::Paths(args)) => paths(args),
     }
+}
+
+fn lsp(context: &Context, args: &LspArgs) -> error::Result<()> {
+    match &args.command {
+        None => crate::help::print(&["debug", "lsp"]),
+        Some(LspCommand::Status) => lsp_status(context),
+        Some(LspCommand::Diagnostics(args)) => lsp_diagnostics(context, args),
+        Some(LspCommand::Symbols(args)) => lsp_symbols(context, args),
+    }
+}
+
+fn lsp_status(context: &Context) -> error::Result<()> {
+    let response = block_on(async {
+        let server = connect(context).await?;
+        super::client::wait_for_plugins(&server.client, Some(here()?)).await;
+        let input = ExperimentalLspStatusInput { location: Some(here()?) };
+        Ok::<_, error::Error>(server.client.json::<Value>(Client::experimental_lsp_status_call(&input)?).await?)
+    })??;
+    print(&pretty(&response["data"])?)
+}
+
+fn lsp_diagnostics(context: &Context, args: &LspDiagnosticsArgs) -> error::Result<()> {
+    let response = block_on(async {
+        let server = connect(context).await?;
+        super::client::wait_for_plugins(&server.client, Some(here()?)).await;
+        let input = ExperimentalLspDiagnosticsInput { location: Some(here()?), file: args.file.clone() };
+        Ok::<_, error::Error>(server.client.json::<Value>(Client::experimental_lsp_diagnostics_call(&input)?).await?)
+    })??;
+    print(&pretty(&response["data"])?)
+}
+
+fn lsp_symbols(context: &Context, args: &LspSymbolsArgs) -> error::Result<()> {
+    let response = block_on(async {
+        let server = connect(context).await?;
+        super::client::wait_for_plugins(&server.client, Some(here()?)).await;
+        let input = ExperimentalLspWorkspaceSymbolInput {
+            location: Some(here()?),
+            query: args.query.clone(),
+            file: args.file.clone(),
+        };
+        Ok::<_, error::Error>(
+            server.client.json::<Value>(Client::experimental_lsp_workspace_symbol_call(&input)?).await?,
+        )
+    })??;
+    print(&pretty(&response["data"])?)
 }
 
 fn agents(context: &Context) -> error::Result<()> {

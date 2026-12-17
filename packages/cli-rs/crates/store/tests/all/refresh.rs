@@ -221,6 +221,35 @@ async fn a_burst_of_mcp_status_changed_events_refetches_the_server_list_once_it_
 }
 
 #[tokio::test(flavor = "local")]
+async fn a_burst_of_lsp_updated_events_refetches_the_status_list_once_it_settles() {
+    let requests = Log::<String>::default();
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            log.push(req.path.clone());
+            async move { ok(json!({ "location": location(), "data": [] })) }
+        }),
+        Options::default(),
+    );
+    let reads = || requests.get().iter().filter(|path| *path == "/api/experimental/lsp/status").count();
+    data.catalog_sync(Catalog::LspStatus, None).await.unwrap();
+    assert_eq!(reads(), 1);
+    for step in ["a", "b", "c", "d", "e"] {
+        emit(
+            &data,
+            json!({
+                "id": format!("evt_lsp_{step}"), "created": 1, "type": "lsp.updated",
+                "location": location(), "data": {},
+            }),
+        );
+    }
+    settle().await;
+    assert_eq!(reads(), 1);
+    tokio::time::sleep(SETTLE * 2).await;
+    assert_eq!(reads(), 2);
+}
+
+#[tokio::test(flavor = "local")]
 async fn invalidations_that_land_before_a_queued_reload_starts_are_absorbed_by_it() {
     let pending = Arc::new(Mutex::new(Vec::<Slot<Reply>>::new()));
     let slots = pending.clone();

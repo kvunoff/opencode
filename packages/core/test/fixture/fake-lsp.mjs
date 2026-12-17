@@ -40,14 +40,25 @@ const syncNone = flag("sync-none")
 const ignoreIdentifier = flag("ignore-identifier")
 const identifierUnchanged = flag("identifier-unchanged")
 const identifierEmpty = flag("identifier-empty")
-const delayPrimary = Number(value("delay-primary") ?? 0)
+const cleanAfterFirst = flag("clean-after-first")
+const providerIdentifier = value("provider-identifier")
+const requireProviderIdentifier = flag("require-provider-identifier")
+const delayPrimary = (value("delay-primary") ?? "").split(",").filter(Boolean).map(Number)
+const pullLog = value("pull-log")
 const messageLog = value("message-log")
 const workspaceHide = value("workspace-hide")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
 let registered = false
 let documentPulls = 0
+let primaryDocumentPulls = 0
 let workspacePulls = 0
+
+const primaryDelay = () => {
+  const delay = delayPrimary[Math.min(primaryDocumentPulls, delayPrimary.length - 1)] ?? 0
+  primaryDocumentPulls++
+  return delay
+}
 
 const send = (payload) => {
   const body = Buffer.from(JSON.stringify(payload))
@@ -118,7 +129,12 @@ function handle(message) {
       capabilities: {
         textDocumentSync: syncNone ? 0 : 1,
         ...(pullMode === "static"
-          ? { diagnosticProvider: workspaceMode ? { workspaceDiagnostics: true } : {} }
+          ? {
+              diagnosticProvider: {
+                ...(providerIdentifier ? { identifier: providerIdentifier } : {}),
+                ...(workspaceMode ? { workspaceDiagnostics: true } : {}),
+              },
+            }
           : {}),
         definitionProvider: true,
         referencesProvider: true,
@@ -233,6 +249,8 @@ function handle(message) {
     if (hang) return
     const identifier = params.identifier !== undefined
     if (ignoreIdentifier && identifier) return
+    if (requireProviderIdentifier && params.identifier !== providerIdentifier) return error(message.id, method)
+    if (!identifier && pullLog) fs.appendFileSync(pullLog, "primary\n")
     if (errorMethod === method) return error(message.id, method)
     if (identifier && identifierUnchanged) {
       return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
@@ -243,8 +261,9 @@ function handle(message) {
     }
     if (workspaceMode === "only") {
       const report = { kind: "full", items: [] }
-      if (!identifier && delayPrimary > 0) {
-        setTimeout(() => respond(message.id, report), delayPrimary)
+      const delay = !identifier && delayPrimary.length > 0 ? primaryDelay() : 0
+      if (delay > 0) {
+        setTimeout(() => respond(message.id, report), delay)
         return
       }
       return respond(message.id, report)
@@ -263,17 +282,19 @@ function handle(message) {
       : undefined
     const report = {
       kind: "full",
-      items: diagnosticsFor(uri),
+      items: cleanAfterFirst && documentPulls > 1 ? [] : diagnosticsFor(uri),
       ...(relatedDocuments ? { relatedDocuments } : {}),
     }
-    if (!identifier && delayPrimary > 0) {
-      setTimeout(() => respond(message.id, report), delayPrimary)
+    const delay = !identifier && delayPrimary.length > 0 ? primaryDelay() : 0
+    if (delay > 0) {
+      setTimeout(() => respond(message.id, report), delay)
       return
     }
     return respond(message.id, report)
   }
   if (method === "workspace/diagnostic") {
     if (hang) return
+    if (requireProviderIdentifier && params.identifier !== providerIdentifier) return error(message.id, method)
     if (errorMethod === method) return error(message.id, method)
     workspacePulls++
     const hidden = workspaceHide && workspacePulls > 1 ? pathToFileURL(path.resolve(workspaceHide)).href : undefined

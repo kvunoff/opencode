@@ -1405,6 +1405,7 @@ impl abi::Read for Scoped<'_> {
         providers(location: Option<&abi::LocationRef>) -> Option<std::sync::Arc<[abi::types::ProviderInfo]>>;
         info() -> abi::Info;
         mcp_servers(location: Option<&abi::LocationRef>) -> Option<std::sync::Arc<[abi::types::McpServer]>>;
+        lsp_status(location: Option<&abi::LocationRef>) -> Option<std::sync::Arc<[abi::types::LSPStatus]>>;
         integrations(location: Option<&abi::LocationRef>) -> Option<std::sync::Arc<[abi::types::IntegrationInfo]>>;
         vcs(location: Option<&abi::LocationRef>) -> Option<abi::types::VcsInfo>;
         route() -> abi::Route;

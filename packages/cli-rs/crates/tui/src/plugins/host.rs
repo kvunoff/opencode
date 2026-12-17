@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use opencode_api::generated::{
-    EventKind, IntegrationInfo, LocationQueryInput, McpServer, ModelInfo, ModelRef, PluginInfo, PluginListInput,
-    PluginSource, PluginState, ProviderID, ProviderInfo, SessionInboxDelivery, UsageLimitsInfo, V2Event, VcsInfo,
+    EventKind, IntegrationInfo, LSPStatus, LocationQueryInput, McpServer, ModelInfo, ModelRef, PluginInfo,
+    PluginListInput, PluginSource, PluginState, ProviderID, ProviderInfo, SessionInboxDelivery, UsageLimitsInfo,
+    V2Event, VcsInfo,
 };
 use opencode_api::kinds::EventKinds;
 use opencode_local::cli_config::AttentionSoundName;
@@ -965,6 +966,10 @@ impl abi::Read for Reader<'_> {
         self.catalog(location, Catalog::McpServer, |data| data.mcp_server.clone())
     }
 
+    fn lsp_status(&self, location: Option<&abi::LocationRef>) -> Option<Arc<[LSPStatus]>> {
+        self.catalog(location, Catalog::LspStatus, |data| data.lsp_status.clone())
+    }
+
     fn integrations(&self, location: Option<&abi::LocationRef>) -> Option<Arc<[IntegrationInfo]>> {
         self.catalog(location, Catalog::Integration, |data| data.integration.clone())
     }
@@ -1256,6 +1261,7 @@ fn builtins(external: Vec<Builtin>) -> Vec<Builtin> {
         super::btw::plugin().into(),
         super::sidebar_context::plugin().into(),
         super::sidebar_limit::plugin().into(),
+        super::sidebar_lsp::plugin().into(),
         super::sidebar_mcp::plugin().into(),
         super::sidebar_todo::plugin().into(),
         super::sidebar_footer::plugin().into(),

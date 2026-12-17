@@ -101,9 +101,16 @@ impl Patch {
         self.root.clear();
         self.paints.clear();
         let blocks = match &shown {
-            Shown::Files { view, wrap, diagnostics, common, .. } => {
-                file_blocks(cx, &files, *view, *wrap, common.permission, common.width, diagnostics.as_ref(), &self.paints)
-            }
+            Shown::Files { view, wrap, diagnostics, common, .. } => file_blocks(
+                cx,
+                &files,
+                *view,
+                *wrap,
+                common.permission,
+                common.width,
+                diagnostics.as_ref(),
+                &self.paints,
+            ),
             Shown::Applied { applied, common } => applied
                 .iter()
                 .map(|(kind, resource)| {

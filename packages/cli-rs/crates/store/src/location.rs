@@ -58,6 +58,7 @@ pub enum Catalog {
     Agent,
     Command,
     Config,
+    LspStatus,
     Integration,
     McpServer,
     McpResource,
@@ -84,6 +85,7 @@ pub struct LocationData {
     pub agent: Option<Arc<[AgentInfo]>>,
     pub command: Option<Arc<[CommandInfo]>>,
     pub config: Option<Arc<[ConfigEntry]>>,
+    pub lsp_status: Option<Arc<[LSPStatus]>>,
     pub integration: Option<Arc<[IntegrationInfo]>>,
     pub mcp_server: Option<Arc<[McpServer]>>,
     pub mcp_resource: Option<Arc<[McpResource]>>,
@@ -108,6 +110,7 @@ impl LocationData {
             Catalog::Agent => self.agent.is_some(),
             Catalog::Command => self.command.is_some(),
             Catalog::Config => self.config.is_some(),
+            Catalog::LspStatus => self.lsp_status.is_some(),
             Catalog::Integration => self.integration.is_some(),
             Catalog::McpServer => self.mcp_server.is_some(),
             Catalog::McpResource => self.mcp_resource.is_some(),
@@ -128,6 +131,7 @@ pub(crate) enum Loaded {
     Agent(Arc<[AgentInfo]>),
     Command(Arc<[CommandInfo]>),
     Config(Arc<[ConfigEntry]>),
+    LspStatus(Arc<[LSPStatus]>),
     Integration(Arc<[IntegrationInfo]>),
     McpServer(Arc<[McpServer]>),
     McpResource(Arc<[McpResource]>),
@@ -145,6 +149,7 @@ impl Loaded {
             Loaded::Agent(value) => data.agent = Some(value),
             Loaded::Command(value) => data.command = Some(value),
             Loaded::Config(value) => data.config = Some(value),
+            Loaded::LspStatus(value) => data.lsp_status = Some(value),
             Loaded::Integration(value) => data.integration = Some(value),
             Loaded::McpServer(value) => data.mcp_server = Some(value),
             Loaded::McpResource(value) => data.mcp_resource = Some(value),
@@ -283,6 +288,13 @@ impl State {
             // mcp.status.changed, so the MCP list syncs here rather than off integration.updated.
             // The server emits one event per MCP server as each settles, so the read waits for the
             // burst to go quiet.
+            V2Event::LspUpdated(_) => {
+                let active = self.has_catalog(Catalog::LspStatus, &location);
+                self.invalidate(Read::Catalog(Catalog::LspStatus, &location));
+                if active {
+                    effects.push(Effect::Settle(Catalog::LspStatus, location));
+                }
+            }
             V2Event::McpStatusChanged(_) => {
                 let active = self.has_catalog(Catalog::McpServer, &location);
                 self.invalidate(Read::Catalog(Catalog::McpServer, &location));
@@ -420,6 +432,7 @@ fn located(event: &V2Event) -> Option<&LocationRef> {
         V2Event::IntegrationUpdated(event) => &event.location,
         V2Event::ConfigUpdated(event) => &event.location,
         V2Event::WebsearchUpdated(event) => &event.location,
+        V2Event::LspUpdated(event) => &event.location,
         V2Event::McpStatusChanged(event) => &event.location,
         V2Event::McpResourcesChanged(event) => &event.location,
         _ => return None,

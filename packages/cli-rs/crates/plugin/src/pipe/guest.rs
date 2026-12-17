@@ -1032,6 +1032,7 @@ fn touched(request: &HostRequest, changed: &Changed) -> bool {
             HostRequest::Models { .. }
             | HostRequest::Providers { .. }
             | HostRequest::McpServers { .. }
+            | HostRequest::LspStatus { .. }
             | HostRequest::Integrations { .. }
             | HostRequest::Vcs { .. } => !changed.locations.is_empty(),
             _ => true,
