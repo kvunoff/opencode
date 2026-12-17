@@ -2,7 +2,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { expect } from "bun:test"
-import { Effect, Schema } from "effect"
+import { Effect, Fiber, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
@@ -635,6 +635,66 @@ it.live("shares one cold-start preparation across concurrent requests", () =>
     const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
     expect(lines).toHaveLength(1)
     expect(service.status().find((item) => item.name === "fake-slow")).toMatchObject({ running: 1 })
+  }),
+)
+
+it.live("lets concurrent cold-start peers retry when the creator is interrupted", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "interrupt.fake")
+    const marker = path.join(location.directory, "interrupt-spawns.log")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    const server = attach(
+      { name: "fake-interrupt", command: ["fake-interrupt"], extensions: [".fake"] },
+      () =>
+        Effect.sleep("120 millis").pipe(
+          Effect.as({
+            command: [
+              process.execPath,
+              path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+              `--cwd-file=${marker}`,
+            ],
+          }),
+        ),
+    )
+    yield* service.transform((editor) => editor.set(server))
+    const first = yield* service
+      .diagnostics({ file, timeoutMs: 2000 })
+      .pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.sleep("20 millis")
+    const second = yield* service
+      .diagnostics({ file, timeoutMs: 2000 })
+      .pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.sleep("20 millis")
+    yield* Fiber.interrupt(first)
+    const diagnostics = yield* Fiber.join(second)
+    expect(diagnostics).toMatchObject([{ message: "fake diagnostic" }])
+    const lines = (yield* Effect.promise(() => fs.readFile(marker, "utf8"))).trim().split("\n")
+    expect(lines).toHaveLength(1)
+  }),
+)
+
+it.live("defaults omitted LSP diagnostic severity to error", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "no-severity.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "x"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-no-severity",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--omit-severity",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, timeoutMs: 1000 })).toMatchObject([
+      { message: "fake diagnostic", severity: 1 },
+    ])
   }),
 )
 

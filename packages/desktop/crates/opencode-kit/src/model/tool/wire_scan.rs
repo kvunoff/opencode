@@ -204,7 +204,11 @@ fn parse_diagnostics(raw: &str) -> Box<[ToolDiagnosticSummary]> {
     for (file, list) in files {
         let Some(items) = list.as_array() else { continue };
         let file: Box<str> = file.into_boxed_str();
-        for d in items.iter().filter(|d| d["severity"].as_i64() == Some(1)).take(3) {
+            let is_error = |d: &&Value| {
+            d.get("severity")
+                .is_none_or(|severity| severity.as_i64() == Some(1))
+        };
+        for d in items.iter().filter(|d| is_error(d)).take(3) {
             let start = &d["range"]["start"];
             out.push(ToolDiagnosticSummary {
                 file: file.clone(),

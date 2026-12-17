@@ -3957,7 +3957,7 @@ function Execute(props: ToolProps) {
       </Show>
       <Show when={files().length > 0}>
         <box marginTop={1}>
-          <PatchedFiles files={files()} />
+          <PatchedFiles files={files()} diagnostics={props.metadata.diagnostics} />
         </box>
       </Show>
     </>
@@ -4051,7 +4051,7 @@ function ApplyPatch(props: ToolProps) {
   return (
     <Switch>
       <Match when={files().length > 0}>
-        <PatchedFiles files={files()} part={props.part} />
+        <PatchedFiles files={files()} part={props.part} diagnostics={props.metadata.diagnostics} />
       </Match>
       <Match when={applied().length > 0}>
         <box flexDirection="column" gap={1}>
@@ -4172,11 +4172,9 @@ function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
   const theme = useTheme()
   const terminalEnvironment = useTuiTerminalEnvironment()
   const errors = createMemo(() => {
-    const normalized = normalizePath(
-      typeof props.filePath === "string" ? props.filePath : "",
-      terminalEnvironment.platform,
-    )
-    return parseDiagnostics(props.diagnostics, normalized)
+    const raw = typeof props.filePath === "string" ? props.filePath : ""
+    const normalized = normalizePath(raw, terminalEnvironment.platform)
+    return parseDiagnostics(props.diagnostics, raw, normalized)
   })
 
   return (
@@ -4238,7 +4236,11 @@ function formatSessionTranscript(
 // missing (a deleted file, or a script's change past the size cap). A change without counts shows only its path.
 // Blocks are kept by position, so a running script's stay put as its changes arrive.
 // A script's error and permission request stay on its own row, so its changes take no part.
-function PatchedFiles(props: { files: ReturnType<typeof parseScriptChanges>; part?: ToolProps["part"] }) {
+function PatchedFiles(props: {
+  files: ReturnType<typeof parseScriptChanges>
+  part?: ToolProps["part"]
+  diagnostics?: unknown
+}) {
   const ctx = use()
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
@@ -4302,6 +4304,7 @@ function PatchedFiles(props: { files: ReturnType<typeof parseScriptChanges>; par
                 />
               </box>
             </Show>
+            <Diagnostics diagnostics={props.diagnostics} filePath={file().relativePath} />
           </BlockTool>
         )}
       </Index>
@@ -4391,8 +4394,9 @@ export function parseQuestionAnswers(value: unknown) {
   )
 }
 
-export function parseDiagnostics(value: unknown, filePath: string) {
-  const diagnostics = recordValue(value)?.[filePath]
+export function parseDiagnostics(value: unknown, ...filePaths: string[]) {
+  const files = recordValue(value)
+  const diagnostics = filePaths.map((filePath) => files?.[filePath]).find((item) => Array.isArray(item))
   if (!Array.isArray(diagnostics)) return []
   return diagnostics
     .flatMap((item) => {
@@ -4401,7 +4405,9 @@ export function parseDiagnostics(value: unknown, filePath: string) {
       const line = finiteNumber(start?.line)
       const character = finiteNumber(start?.character)
       const message = stringValue(diagnostic?.message)
-      if (diagnostic?.severity !== 1 || line === undefined || character === undefined || !message) return []
+      const severity = diagnostic?.severity
+      if ((severity !== undefined && severity !== 1) || line === undefined || character === undefined || !message)
+        return []
       return [{ range: { start: { line, character } }, message }]
     })
     .slice(0, 3)

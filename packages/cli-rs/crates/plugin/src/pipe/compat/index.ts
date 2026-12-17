@@ -105,6 +105,7 @@ export const modules: Record<string, Record<string, unknown>> = {
         "Credential",
         "Integration",
         "Location",
+        "Lsp",
         "Mcp",
         "Model",
         "PersistentPty",

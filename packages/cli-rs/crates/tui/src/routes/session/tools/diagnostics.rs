@@ -30,8 +30,11 @@ pub fn parse(diagnostics: Option<&Value>, path: &str) -> Vec<Diagnostic> {
                 .and_then(Value::as_object)?;
             let finite = |key: &str| start.get(key).and_then(opencode_tui_ui::tool_info::finite_number);
             let message = item.get("message").and_then(Value::as_str)?;
-            let error = item.get("severity").and_then(Value::as_f64) == Some(1.0);
-            if !error || message.is_empty() {
+            let severity = item.get("severity").and_then(Value::as_f64);
+            if severity.is_some_and(|value| value != 1.0) {
+                return None;
+            }
+            if message.is_empty() {
                 return None;
             }
             Some(Diagnostic { line: finite("line")?, character: finite("character")?, message: message.to_owned() })
@@ -76,6 +79,7 @@ mod tests {
             "/p/a.rs": [
                 error(0, "first"),
                 { "severity": 2, "message": "warning", "range": { "start": { "line": 1, "character": 0 } } },
+                { "message": "omitted severity", "range": { "start": { "line": 1, "character": 1 } } },
                 error(2, ""),
                 { "severity": 1, "message": "no range" },
                 error(3, "second"),
@@ -86,8 +90,8 @@ mod tests {
         });
         let parsed = parse(Some(&diagnostics), "/p/a.rs");
         let messages: Vec<_> = parsed.iter().map(|item| item.message.as_str()).collect();
-        assert_eq!(messages, ["first", "second", "third"]);
-        assert_eq!((parsed[1].line, parsed[1].character), (3.0, 4.0));
+        assert_eq!(messages, ["first", "omitted severity", "second"]);
+        assert_eq!((parsed[1].line, parsed[1].character), (1.0, 1.0));
         assert!(parse(Some(&diagnostics), "/p/c.rs").is_empty());
         assert!(parse(Some(&json!([])), "/p/a.rs").is_empty());
         assert!(parse(None, "/p/a.rs").is_empty());

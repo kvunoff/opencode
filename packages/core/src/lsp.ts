@@ -560,45 +560,49 @@ const layer = Layer.effect(
 
     const clientFor = (target: Match) =>
       Effect.gen(function* () {
-        const key = clientKey(target.server, target.root)
-        const recent = broken.get(key)
-        if (recent) {
-          if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
-          deleteBroken(key)
-        }
-        const existing = clients.get(key)
-        if (existing?.client.usable) {
-          return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
-        }
-        if (existing) {
-          clients.delete(key)
-          existing.client.dispose()
-        }
-        const pending = spawning.get(key)
-        if (pending) {
-          const result = yield* Deferred.await(pending)
-          if (!result?.ok) return result
-          return { ok: true as const, target: { ...result.target, file: target.file, root: target.root } }
-        }
-        const deferred = Deferred.makeUnsafe<ClientResult>()
-        spawning.set(key, deferred)
-        return yield* createClient(target).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => {
-              if (spawning.get(key) === deferred) spawning.delete(key)
-              if (Exit.isSuccess(exit)) {
+        while (true) {
+          const key = clientKey(target.server, target.root)
+          const recent = broken.get(key)
+          if (recent) {
+            if (recent.until > Date.now()) return { ok: false as const, error: recent.error }
+            deleteBroken(key)
+          }
+          const existing = clients.get(key)
+          if (existing?.client.usable) {
+            return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
+          }
+          if (existing) {
+            clients.delete(key)
+            existing.client.dispose()
+          }
+          const pending = spawning.get(key)
+          if (pending) {
+            const result = yield* Deferred.await(pending)
+            // An interrupted creator lets peers retry instead of inheriting its cancellation.
+            if (result === undefined) continue
+            if (!result.ok) return result
+            return { ok: true as const, target: { ...result.target, file: target.file, root: target.root } }
+          }
+          const deferred = Deferred.makeUnsafe<ClientResult>()
+          spawning.set(key, deferred)
+          return yield* createClient(target).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                if (spawning.get(key) === deferred) spawning.delete(key)
+                if (Exit.isSuccess(exit)) {
+                  Deferred.doneUnsafe(deferred, exit)
+                  return
+                }
+                if (Cause.hasInterruptsOnly(exit.cause)) {
+                  // A cancelled caller must not cancel peers sharing the same cold start.
+                  Deferred.doneUnsafe(deferred, Exit.succeed(undefined))
+                  return
+                }
                 Deferred.doneUnsafe(deferred, exit)
-                return
-              }
-              if (Cause.hasInterruptsOnly(exit.cause)) {
-                // A cancelled caller must not cancel peers sharing the same cold start.
-                Deferred.doneUnsafe(deferred, Exit.succeed(undefined))
-                return
-              }
-              Deferred.doneUnsafe(deferred, exit)
-            }),
-          ),
-        )
+              }),
+            ),
+          )
+        }
       })
 
     const targets = (file: string, options?: { readonly text?: string }) =>

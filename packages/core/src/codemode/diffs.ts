@@ -132,7 +132,9 @@ export const changes = (tool: string, input: unknown, result: Result): ReadonlyA
   if (tool !== "write") return []
   const args = Option.getOrUndefined(decodeWrite(input))
   const match =
-    typeof result.output === "string" ? /^(Created|Wrote) file successfully: (.+)$/.exec(result.output) : null
+    typeof result.output === "string"
+      ? /^(Created|Wrote) file successfully: ([^\r\n]+)/.exec(result.output)
+      : null
   if (!args || !match) return []
   const file = match[2]!
   if (match[1] === "Wrote") return [{ file, status: "modified" }]

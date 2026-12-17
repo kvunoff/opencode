@@ -170,7 +170,8 @@ function normalizeDiagnostic(raw: unknown) {
       start: { line: start.line, character: start.character },
       end: { line: end.line, character: end.character },
     },
-    ...(typeof item.severity === "number" ? { severity: item.severity } : {}),
+    // LSP defaults an omitted severity to Error (1).
+    severity: typeof item.severity === "number" ? item.severity : 1,
     ...(code !== undefined ? { code } : {}),
     ...(typeof item.source === "string" ? { source: item.source } : {}),
     message: item.message,

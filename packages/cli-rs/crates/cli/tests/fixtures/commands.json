@@ -29,6 +29,19 @@
     "commands": [
      {"name":"agents","aliases":[],"description":"List all agents","globalFlags":["standalone","server"],"arguments":[],"flags":[],"commands":[]},
      {"name":"config","aliases":[],"description":"List configuration sources","globalFlags":["standalone","server"],"arguments":[],"flags":[],"commands":[]},
+     {
+      "name": "lsp",
+      "aliases": [],
+      "description": "Inspect language servers",
+      "globalFlags": ["standalone","server"],
+      "arguments": [],
+      "flags": [],
+      "commands": [
+       {"name":"status","aliases":[],"description":"Show LSP server status","globalFlags":[],"arguments":[],"flags":[],"commands":[]},
+       {"name":"diagnostics","aliases":[],"description":"Get diagnostics for a file","globalFlags":[],"arguments":[{"name":"file","type":"String","choices":[],"description":"Absolute path or path relative to the current directory","optional":false,"variadic":false}],"flags":[],"commands":[]},
+       {"name":"symbols","aliases":[],"description":"Search workspace symbols","globalFlags":[],"arguments":[{"name":"query","type":"String","choices":[],"description":"Symbol query","optional":false,"variadic":false}],"flags":[{"name":"file","aliases":["f"],"type":"String","choices":[],"description":"File used to select and start the language server","hidden":false,"optional":true,"repeated":false,"optionalValue":false}],"commands":[]}
+      ]
+     },
      {"name":"heap-dump","aliases":[],"description":"Write a heap snapshot of the running server and print its path","globalFlags":["server"],"arguments":[],"flags":[{"name":"directory","aliases":[],"type":"String","choices":[],"description":"Directory to write the snapshot into instead of the server's log directory","hidden":false,"optional":true,"repeated":false,"optionalValue":false}],"commands":[]},
      {"name":"paths","aliases":[],"description":"Show global paths (data, config, cache, state)","globalFlags":[],"arguments":[{"name":"name","type":"Choice","choices":["db","home","data","config","cache","state","tmp","bin","log","repos"],"description":"Print only one path: db, home, data, config, cache, state, tmp, bin, log, repos","optional":true,"variadic":false}],"flags":[],"commands":[]}
     ]

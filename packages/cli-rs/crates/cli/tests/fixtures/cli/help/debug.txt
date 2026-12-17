@@ -15,5 +15,6 @@
 [1mSUBCOMMANDS[0m
   [36magents[0m       List all agents
   [36mconfig[0m       List configuration sources
+  [36mlsp[0m          Inspect language servers
   [36mheap-dump[0m    Write a heap snapshot of the running server and print its path
   [36mpaths[0m        Show global paths (data, config, cache, state)

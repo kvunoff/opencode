@@ -259,6 +259,47 @@ describe("TUI inline tool wrapping", () => {
     ).toEqual([{ message: "valid", range: { start: { line: 2, character: 3 } } }])
   })
 
+  test("matches raw or normalized diagnostic paths and defaults missing severity to error", () => {
+    const range = { start: { line: 1, character: 2 } }
+    expect(
+      parseDiagnostics(
+        {
+          "src/a.ts": [
+            { message: "raw path", range },
+            { severity: 2, message: "warning", range },
+          ],
+          "C:\\repo\\src\\a.ts": [{ severity: 1, message: "normalized path", range }],
+        },
+        "src/a.ts",
+        "C:\\repo\\src\\a.ts",
+      ),
+    ).toEqual([{ message: "raw path", range }])
+    expect(
+      parseDiagnostics(
+        { "C:\\repo\\src\\a.ts": [{ message: "normalized fallback", range }] },
+        "src/a.ts",
+        "C:\\repo\\src\\a.ts",
+      ),
+    ).toEqual([{ message: "normalized fallback", range }])
+    const [file] = parseApplyPatchFiles([
+      {
+        file: "src/a.ts",
+        filePath: "/repo/src/a.ts",
+        type: "update",
+        patch: "@@ -1 +1 @@\n-a\n+b\n",
+        additions: 1,
+        deletions: 1,
+      },
+    ])
+    expect(
+      parseDiagnostics(
+        { "src/a.ts": [{ message: "patch error", range }] },
+        file!.relativePath,
+        file!.filePath,
+      ),
+    ).toEqual([{ message: "patch error", range }])
+  })
+
   test("labels only explicit subagent model overrides", () => {
     const models = [{ providerID: "anthropic", id: "claude-opus-4-1", name: "Claude Opus 4.1" }]
     expect(subagentModelLabel(undefined, models)).toBeUndefined()

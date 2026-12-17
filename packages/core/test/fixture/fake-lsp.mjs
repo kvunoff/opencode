@@ -20,6 +20,7 @@ const workspaceSymbols = jsonValue("workspace-symbols")
 const implementations = jsonValue("implementations")
 const definitions = jsonValue("definitions")
 const referenceItems = jsonValue("references")
+const omitSeverity = flag("omit-severity")
 const severity = Number(value("severity") ?? (flag("error-severity") ? 1 : 2))
 const message = value("message") ?? "fake diagnostic"
 const hang = flag("hang")
@@ -64,7 +65,7 @@ function diagnosticsFor(uri) {
   return [
     {
       range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
-      severity,
+      ...(omitSeverity ? {} : { severity }),
       message,
     },
   ]

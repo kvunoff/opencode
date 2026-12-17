@@ -37,6 +37,13 @@ describe("CodeModeDiffs", () => {
     expect(
       CodeModeDiffs.changes("write", { path: "n.md", content: "y\n" }, { output: "Wrote file successfully: n.md" }),
     ).toEqual([{ file: "n.md", status: "modified" }])
+    expect(
+      CodeModeDiffs.changes(
+        "write",
+        { path: "n.md", content: "y\n" },
+        { output: "Created file successfully: n.md\n\nLSP errors detected in this file, please fix:\n<diagnostics/>" },
+      ),
+    ).toMatchObject([{ file: "n.md", status: "added", additions: 1, deletions: 0 }])
     expect(CodeModeDiffs.changes("read", { path: "a.ts" }, patchResult(edit))).toEqual([])
   })
 
