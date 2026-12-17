@@ -33,6 +33,7 @@ const crashMarker = value("crash-marker")
 const initFailure = value("init-failure")
 const cwdFile = value("cwd-file")
 const watchLog = value("watch-log")
+const closeLog = value("close-log")
 const relatedFile = value("related-file")
 const relatedOnce = flag("related-once")
 const relatedCleanOwn = flag("related-clean-own")
@@ -343,6 +344,7 @@ function handle(message) {
     return
   }
   if (method === "textDocument/didClose") {
+    if (closeLog) fs.appendFileSync(closeLog, `${params.textDocument?.uri}\n`)
     docs.delete(params.textDocument?.uri)
     return
   }

@@ -85,6 +85,11 @@ type Match = {
   readonly file: string
 }
 
+type ClientEntry = {
+  readonly client: Client
+  readonly server: Schema.Server
+}
+
 type ClientResult =
   | { readonly ok: true; readonly target: Target }
   | { readonly ok: false; readonly error: Schema.Error }
@@ -94,6 +99,7 @@ const clientKey = (server: Schema.Server, root: string) => `${server.name}\0${ro
 
 const MAX_WORKSPACE_SYMBOLS = 100
 const MAX_IMPLEMENTATION_LOCATIONS = 100
+const MAX_CLIENTS = 64
 
 function isPosition(value: unknown): value is Schema.Position {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
@@ -200,7 +206,7 @@ const layer = Layer.effect(
     const scope = yield* Effect.scope
     const runPromise = Effect.runPromiseWith(yield* Effect.context())
     const paths = environment.path
-    const clients = new Map<string, { client: Client; server: Schema.Server }>()
+    const clients = new Map<string, ClientEntry>()
     const retired = new Set<Client>()
     const broken = new Map<
       string,
@@ -235,13 +241,32 @@ const layer = Layer.effect(
       clearBrokenTimer(key)
       return broken.delete(key)
     }
+    const touchClient = (key: string, entry: ClientEntry) => {
+      clients.delete(key)
+      clients.set(key, entry)
+    }
+    const retireClient = (key: string, entry: ClientEntry) => {
+      clients.delete(key)
+      retired.add(entry.client)
+      entry.client.retire()
+    }
+    const trimClients = (keep: string) => {
+      while (clients.size > MAX_CLIENTS) {
+        let victim: [string, ClientEntry] | undefined
+        for (const candidate of clients) {
+          if (candidate[0] === keep) continue
+          victim = candidate
+          break
+        }
+        if (!victim) break
+        retireClient(victim[0], victim[1])
+      }
+    }
     const reconcile = (servers: readonly Schema.Server[]) => {
       const current = new Map(servers.map((server) => [server.name, JSON.stringify(server)]))
       for (const [key, entry] of clients) {
         if (current.get(entry.server.name) === JSON.stringify(entry.server)) continue
-        clients.delete(key)
-        retired.add(entry.client)
-        entry.client.retire()
+        retireClient(key, entry)
       }
       for (const [key, entry] of broken) {
         if (current.get(entry.name) === entry.definition) continue
@@ -496,6 +521,7 @@ const layer = Layer.effect(
         const key = clientKey(target.server, target.root)
         const existing = clients.get(key)
         if (existing?.client.usable) {
+          touchClient(key, existing)
           return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
         }
         if (existing) {
@@ -568,6 +594,7 @@ const layer = Layer.effect(
         })
         holder.client = client
         clients.set(key, { client, server: target.server })
+        trimClients(key)
         return { ok: true as const, target: { client, server: target.server, root: target.root, file: target.file } }
       }).pipe(
         Effect.catchCause((cause) => {
@@ -590,6 +617,7 @@ const layer = Layer.effect(
           }
           const existing = clients.get(key)
           if (existing?.client.usable) {
+            touchClient(key, existing)
             return { ok: true as const, target: { ...existing, file: target.file, root: target.root } }
           }
           if (existing) {

@@ -664,6 +664,31 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 
+  it.live("write refreshes push diagnostics for identical contents", () =>
+    withTempDir((tmp) => {
+      const fixture = makeFixture()
+      const file = path.join(tmp.path, "same-content.fake")
+      return Effect.promise(() => fs.writeFile(file, "same")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, fixture, ({ registry, lsp }) =>
+            Effect.gen(function* () {
+              yield* registerFake(lsp, fakeCommand("--severity=1", "--message=same content problem"))
+              for (const id of ["same-content-1", "same-content-2"]) {
+                const written = yield* executeTool(
+                  registry,
+                  call("write", { path: "same-content.fake", content: "same" }, id),
+                )
+                expect(written.status).toBe("completed")
+                if (written.status !== "completed") return
+                expect(written.output).toContain("same content problem")
+              }
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
   it.live("write clears preopen diagnostics before collecting fresh results", () =>
     withTempDir((tmp) => {
       const fixture = makeFixture()
@@ -787,4 +812,3 @@ describe("LSP diagnostics in mutation tools", () => {
     }),
   )
 })
-

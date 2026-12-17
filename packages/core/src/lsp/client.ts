@@ -64,6 +64,12 @@ type Waiter = {
 
 type Message = Record<string, unknown>
 
+type OpenDocument = {
+  readonly version: number
+  readonly text: string
+  readonly stale?: boolean
+}
+
 type ServerCapabilities = {
   readonly textDocumentSync?: number | { readonly openClose?: boolean; readonly change?: number }
   readonly diagnosticProvider?: unknown
@@ -101,6 +107,7 @@ const DIAGNOSTICS_DEBOUNCE_MS = 150
 const DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS = 5_000
 const DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS = 10_000
 const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
+export const MAX_OPEN_DOCUMENTS = 512
 const MAX_PULL_SCOPES = 512
 const MAX_PULL_ENTRIES = 2048
 const MAX_PULL_CLEARED = 2048
@@ -264,7 +271,7 @@ export class Client {
   private pullGeneration = 0
   private readonly preopenDiagnostics = new Map<string, { readonly at: number; readonly diagnostics: unknown[] }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
-  private readonly opened = new Map<string, { version: number; text: string }>()
+  private readonly opened = new Map<string, OpenDocument>()
   private readonly registrations = new Map<string, Registration>()
   private readonly registrationListeners = new Set<() => void>()
   private readonly diagnosticListeners = new Set<(input: { path: string }) => void>()
@@ -499,7 +506,7 @@ export class Client {
         : DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS)
     const text = options?.text ?? (await this.readFile(file))
     const open = this.opened.get(uri)
-    const changed = !open || open.text !== text
+    const changed = !open || open.text !== text || open.stale === true
 
     if (this.pullAvailable(mode)) {
       const synced = await this.syncDocument(file, text)
@@ -507,6 +514,7 @@ export class Client {
     }
 
     if (!changed && this.pushDiagnostics.has(uri)) {
+      this.touchOpened(uri)
       return dedupeDiagnostics(this.pushDiagnostics.get(uri) ?? [])
     }
 
@@ -903,6 +911,47 @@ export class Client {
     }
   }
 
+  private storeOpened(uri: string, entry: OpenDocument) {
+    this.opened.delete(uri)
+    this.opened.set(uri, entry)
+    this.evictOpened(uri)
+  }
+
+  private touchOpened(uri: string) {
+    const entry = this.opened.get(uri)
+    if (!entry) return
+    this.opened.delete(uri)
+    this.opened.set(uri, entry)
+  }
+
+  private clearCaches(uri: string, error: Error) {
+    this.pushDiagnostics.delete(uri)
+    this.preopenDiagnostics.delete(uri)
+    this.clearPushDebounces(uri)
+    this.clearPullDiagnostics(uri)
+    this.rejectAllWaiters(uri, error)
+  }
+
+  private evictOpened(keep: string) {
+    while (this.opened.size > MAX_OPEN_DOCUMENTS) {
+      let victim: string | undefined
+      for (const uri of this.opened.keys()) {
+        if (uri === keep) continue
+        victim = uri
+        break
+      }
+      if (victim === undefined) break
+      this.opened.delete(victim)
+      this.clearCaches(victim, new Error("Document closed while waiting for diagnostics"))
+      if (!this.session) continue
+      try {
+        this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri: victim } } })
+      } catch {
+        // The server may already have exited.
+      }
+    }
+  }
+
   private async syncDocument(file: string, text?: string): Promise<SyncResult> {
     const uri = this.uri(file)
     const desired = text ?? (await this.readFile(file))
@@ -910,7 +959,7 @@ export class Client {
 
     if (!open) {
       this.clearPullDiagnostics(uri)
-      this.opened.set(uri, { version: 1, text: desired })
+      this.storeOpened(uri, { version: 1, text: desired })
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
       this.notify({
         jsonrpc: "2.0",
@@ -922,14 +971,17 @@ export class Client {
       return { uri, version: 1, changed: true }
     }
 
-    if (open.text === desired) return { uri, version: open.version, changed: false }
+    if (open.text === desired && !open.stale) {
+      this.touchOpened(uri)
+      return { uri, version: open.version, changed: false }
+    }
 
     // Reopen cycles keep the version increasing, so a late publish from before didClose cannot match the new open.
     const version = open.version + 1
     this.rejectSupersededWaiters(uri, version)
     const reopen = this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE
     if (reopen) {
-      this.opened.set(uri, { version, text: desired })
+      this.storeOpened(uri, { version, text: desired })
       this.pushDiagnostics.delete(uri)
       this.preopenDiagnostics.delete(uri)
       this.clearPushDebounces(uri)
@@ -954,7 +1006,7 @@ export class Client {
     this.clearPushDebounces(uri)
     this.clearPullDiagnostics(uri)
     this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
-    this.opened.set(uri, { version, text: desired })
+    this.storeOpened(uri, { version, text: desired })
     this.notify({
       jsonrpc: "2.0",
       method: "textDocument/didChange",
@@ -1007,11 +1059,9 @@ export class Client {
 
   clearFile(file: string) {
     const uri = this.uri(file)
-    this.pushDiagnostics.delete(uri)
-    this.preopenDiagnostics.delete(uri)
-    this.clearPushDebounces(uri)
-    this.clearPullDiagnostics(uri)
-    this.rejectAllWaiters(uri, new Error("Document changed while waiting for diagnostics"))
+    const open = this.opened.get(uri)
+    if (open) this.opened.set(uri, { ...open, stale: true })
+    this.clearCaches(uri, new Error("Document changed while waiting for diagnostics"))
   }
 
   forget(file: string, deleted = false) {

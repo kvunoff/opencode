@@ -7,7 +7,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
-import { normalizeDiagnostic } from "@opencode/core/lsp/client"
+import { MAX_OPEN_DOCUMENTS, normalizeDiagnostic } from "@opencode/core/lsp/client"
 import { Diagnostic } from "@opencode/core/lsp/diagnostic"
 import { attach } from "@opencode/core/lsp/runtime-server"
 import { ConfigLspPlugin, resolveLspConfig } from "@opencode/core/config/plugin/lsp"
@@ -2184,6 +2184,44 @@ it.live("preserves push diagnostics published before the first didOpen", () =>
     )
     yield* service.touch(file)
     expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "preopen push diagnostic" }])
+  }),
+)
+
+it.live("evicts the least recently used open documents past the cap", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const closeLog = path.join(location.directory, "open-cap-close.log")
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-open-cap",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          `--close-log=${closeLog}`,
+          "--message=open cap diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const files = Array.from({ length: MAX_OPEN_DOCUMENTS + 1 }, (_, index) =>
+      path.join(location.directory, `open-cap-${index}.fake`),
+    )
+    yield* Effect.promise(() => Promise.all(files.map((file) => fs.writeFile(file, "x"))))
+    for (const file of files) {
+      yield* service.touch(file)
+      let cached = service.diagnosticsAll()[file]
+      for (let attempt = 0; attempt < 200 && !cached; attempt++) {
+        yield* Effect.sleep("1 millis")
+        cached = service.diagnosticsAll()[file]
+      }
+      expect(cached).toMatchObject([{ message: "open cap diagnostic" }])
+    }
+    expect(service.diagnosticsAll()[files[0]!]).toBeUndefined()
+    expect(Object.keys(service.diagnosticsAll())).toHaveLength(MAX_OPEN_DOCUMENTS)
+    const closes = yield* Effect.promise(() => fs.readFile(closeLog, "utf8"))
+    expect(closes).toContain(pathToFileURL(files[0]!).href)
+    expect(closes).not.toContain(pathToFileURL(files.at(-1)!).href)
   }),
 )
 
