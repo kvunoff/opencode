@@ -206,6 +206,14 @@ impl State {
         self.refresh_together(&[catalog], vec![catalog], location, effects);
     }
 
+    fn refresh_lsp_status(&mut self, location: &Location, effects: &mut Vec<Effect>) {
+        let active = self.has_catalog(Catalog::LspStatus, location);
+        self.invalidate(Read::Catalog(Catalog::LspStatus, location));
+        if active {
+            effects.push(Effect::Settle(Catalog::LspStatus, location.clone()));
+        }
+    }
+
     /// Invalidates `catalogs` and reads them again together when any of `watched` was read.
     fn refresh_together(
         &mut self,
@@ -247,6 +255,13 @@ impl State {
             _ => {}
         }
         let Some(location) = located(event) else {
+            if matches!(event, V2Event::LspUpdated(_)) {
+                let locations: Vec<Location> = self.locations.keys().cloned().collect();
+                for location in &locations {
+                    self.refresh_lsp_status(location, effects);
+                }
+                return;
+            }
             // A catalog change published outside a Location's context (a plugin's deferred registration) carries no
             // location, and the catalog publishes no further event once it settles. It may belong to any Location here.
             if let Some(catalog) = catalog_event(event) {
@@ -288,13 +303,7 @@ impl State {
             // mcp.status.changed, so the MCP list syncs here rather than off integration.updated.
             // The server emits one event per MCP server as each settles, so the read waits for the
             // burst to go quiet.
-            V2Event::LspUpdated(_) => {
-                let active = self.has_catalog(Catalog::LspStatus, &location);
-                self.invalidate(Read::Catalog(Catalog::LspStatus, &location));
-                if active {
-                    effects.push(Effect::Settle(Catalog::LspStatus, location));
-                }
-            }
+            V2Event::LspUpdated(_) => self.refresh_lsp_status(&location, effects),
             V2Event::McpStatusChanged(_) => {
                 let active = self.has_catalog(Catalog::McpServer, &location);
                 self.invalidate(Read::Catalog(Catalog::McpServer, &location));

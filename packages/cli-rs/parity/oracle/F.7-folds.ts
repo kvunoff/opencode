@@ -303,6 +303,7 @@ const extra: [string, string, unknown][] = [
   ["no-previous", "session.model.selected", { data: { model: { providerID: "p", id: "n" } } }],
   ["compaction", "session.inbox.enqueued", { data: { inboxID: "msg_0010", item: { type: "compaction", delivery: "steer", payload: {} } } }],
   ["global", "form.created", { data: { form: { id: "frm_3", sessionID: "global", title: "Elicit" } } }],
+  ["no-location", "lsp.updated", { location: undefined }],
 ]
 
 // The variants in V2Event's order, each with its type name.

@@ -250,6 +250,30 @@ async fn a_burst_of_lsp_updated_events_refetches_the_status_list_once_it_settles
 }
 
 #[tokio::test(flavor = "local")]
+async fn a_locationless_lsp_updated_event_refreshes_every_loaded_lsp_status() {
+    let requests = Log::<String>::default();
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            log.push(req.path.clone());
+            let directory = req.param("location[directory]").unwrap_or("/project").to_owned();
+            async move { ok(json!({ "location": { "directory": directory }, "data": [] })) }
+        }),
+        Options::default(),
+    );
+    let reads = || requests.get().iter().filter(|path| *path == "/api/experimental/lsp/status").count();
+    for directory in ["/project", "/other"] {
+        data.catalog_sync(Catalog::LspStatus, Some(&opencode_store::Location::new(directory))).await.unwrap();
+    }
+    assert_eq!(reads(), 2);
+    emit(&data, json!({ "id": "evt_lsp_global", "created": 1, "type": "lsp.updated", "data": {} }));
+    settle().await;
+    assert_eq!(reads(), 2);
+    tokio::time::sleep(SETTLE * 2).await;
+    wait(|| reads() == 4).await;
+}
+
+#[tokio::test(flavor = "local")]
 async fn invalidations_that_land_before_a_queued_reload_starts_are_absorbed_by_it() {
     let pending = Arc::new(Mutex::new(Vec::<Slot<Reply>>::new()));
     let slots = pending.clone();

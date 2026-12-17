@@ -525,7 +525,6 @@ export class Client {
     const open = this.opened.get(uri)
     if (!open) return 1
     if (!changed) return open.version
-    if (this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE) return 1
     return open.version + 1
   }
 
@@ -727,8 +726,10 @@ export class Client {
     const params = record(raw)
     const uri = params?.uri
     if (typeof uri !== "string") return
-    const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
     const version = typeof params?.version === "number" ? params.version : undefined
+    const open = this.opened.get(uri)
+    if (version !== undefined && version !== open?.version) return
+    const diagnostics = normalizeDiagnostics(Array.isArray(params?.diagnostics) ? params.diagnostics : [])
     this.pushDiagnostics.set(uri, diagnostics)
     this.published.set(uri, { at: Date.now(), ...(version !== undefined ? { version } : {}) })
     const waiters = this.waiters.get(uri)
@@ -821,6 +822,7 @@ export class Client {
     if (!open) {
       this.pushDiagnostics.delete(uri)
       this.clearPullDiagnostics(uri)
+      this.opened.set(uri, { version: 1, text: desired })
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
       this.notify({
         jsonrpc: "2.0",
@@ -829,32 +831,33 @@ export class Client {
           textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
         },
       })
-      this.opened.set(uri, { version: 1, text: desired })
       return { uri, version: 1, changed: true }
     }
 
     if (open.text === desired) return { uri, version: open.version, changed: false }
 
+    // Reopen cycles keep the version increasing, so a late publish from before didClose cannot match the new open.
+    const version = open.version + 1
     const reopen = this.refresh === "reopen" || this.syncKind === TEXT_DOCUMENT_SYNC_NONE
     if (reopen) {
-      this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
-      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
-      this.opened.delete(uri)
+      this.opened.set(uri, { version, text: desired })
       this.pushDiagnostics.delete(uri)
       this.clearPullDiagnostics(uri)
+      this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
+      this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
+      this.pushDiagnostics.delete(uri)
       this.notify({
         jsonrpc: "2.0",
         method: "textDocument/didOpen",
         params: {
-          textDocument: { uri, languageId: this.language(file), version: 1, text: desired },
+          textDocument: { uri, languageId: this.language(file), version, text: desired },
         },
       })
-      this.opened.set(uri, { version: 1, text: desired })
-      return { uri, version: 1, changed: true }
+      return { uri, version, changed: true }
     }
 
-    const version = open.version + 1
     this.sendWatchedFile(uri, FILE_CHANGE_CHANGED)
+    this.opened.set(uri, { version, text: desired })
     this.notify({
       jsonrpc: "2.0",
       method: "textDocument/didChange",
@@ -866,7 +869,6 @@ export class Client {
             : [{ text: desired }],
       },
     })
-    this.opened.set(uri, { version, text: desired })
     return { uri, version, changed: true }
   }
 
@@ -1000,14 +1002,12 @@ export class Client {
     const generation = ++this.pullGeneration
     let handled = false
     let failure: unknown
-    const results: unknown[] = []
     const documentSupported = this.staticPull || this.documentPullSupported()
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
     if (workspaceSupported) {
       try {
         await this.pullWorkspaceDiagnostics(deadline, generation)
         handled = true
-        results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
         failure = failure ?? error
       }
@@ -1016,13 +1016,12 @@ export class Client {
       try {
         await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()), generation)
         handled = true
-        results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
         failure = failure ?? error
       }
     }
     if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
-    return dedupeDiagnostics(results)
+    return dedupeDiagnostics(this.pullDiagnostics.get(uri) ?? [])
   }
 
   private async collectPullRequests(

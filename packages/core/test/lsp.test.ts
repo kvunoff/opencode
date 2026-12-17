@@ -1334,6 +1334,48 @@ it.live("drops an in-flight pull that started before the document was cleared", 
   }),
 )
 
+it.live("drops a workspace snapshot cleared while a full pull is still in flight", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "full-clear-in-flight.fake")
+    const pullLog = path.join(location.directory, "full-clear-in-flight-pull.log")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-full-clear-in-flight",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--workspace=only",
+          "--sync-none",
+          "--severity=1",
+          "--message=stale workspace diagnostic",
+          "--delay-primary=200",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const pending = yield* service.diagnostics({ file, mode: "full", timeoutMs: 1000 }).pipe(Effect.forkChild)
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    yield* Effect.promise(() => fs.writeFile(file, "two"))
+    yield* service.touch(file)
+    expect(yield* Fiber.join(pending)).toEqual([])
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
 it.live("sends the static diagnosticProvider identifier on document pulls", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
@@ -1409,6 +1451,68 @@ it.live("records a changed watched-file event when reopening an edited document"
     expect(changes).toHaveLength(2)
     expect(changes[0]).toStartWith("1:")
     expect(changes[1]).toStartWith("2:")
+  }),
+)
+
+it.live("ignores versioned push diagnostics for an older document version", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "ordered-push.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-ordered-push",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--out-of-order-push",
+          "--message=versioned diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "versioned diagnostic" },
+    ])
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "versioned diagnostic" },
+    ])
+    yield* Effect.sleep("100 millis")
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "versioned diagnostic" }])
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "versioned diagnostic" },
+    ])
+  }),
+)
+
+it.live("ignores late versioned push diagnostics from an earlier open cycle", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "reopen-push.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-reopen-push",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--late-reopen-push",
+          "--sync-none",
+          "--message=reopened diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "reopened diagnostic" },
+    ])
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "reopened diagnostic" },
+    ])
+    yield* Effect.sleep("120 millis")
+    expect(service.diagnosticsAll()[file]).toMatchObject([{ message: "reopened diagnostic" }])
   }),
 )
 

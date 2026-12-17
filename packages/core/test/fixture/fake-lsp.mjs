@@ -43,12 +43,15 @@ const identifierEmpty = flag("identifier-empty")
 const cleanAfterFirst = flag("clean-after-first")
 const providerIdentifier = value("provider-identifier")
 const requireProviderIdentifier = flag("require-provider-identifier")
+const outOfOrderPush = flag("out-of-order-push")
+const lateReopenPush = flag("late-reopen-push")
 const delayPrimary = (value("delay-primary") ?? "").split(",").filter(Boolean).map(Number)
 const pullLog = value("pull-log")
 const messageLog = value("message-log")
 const workspaceHide = value("workspace-hide")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
+const reopenPushesScheduled = new Set()
 let registered = false
 let documentPulls = 0
 let primaryDocumentPulls = 0
@@ -80,14 +83,14 @@ process.stdin.on("data", (chunk) => {
   }
 })
 
-function diagnosticsFor(uri) {
+function diagnosticsFor(uri, messageOverride) {
   if (empty) return []
   if (hang) return []
   return [
     {
       range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
       ...(omitSeverity ? {} : { severity }),
-      message,
+      message: messageOverride ?? message,
     },
   ]
 }
@@ -195,6 +198,26 @@ function handle(message) {
     }
     if (pullMode) return
     if (hang) return
+    if (lateReopenPush) {
+      const uri = params.textDocument.uri
+      const version = params.textDocument.version
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri, ...(typeof version === "number" ? { version } : {}), diagnostics: diagnosticsFor(uri) },
+      })
+      if (!reopenPushesScheduled.has(uri)) {
+        reopenPushesScheduled.add(uri)
+        setTimeout(() => {
+          send({
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: { uri, version: 1, diagnostics: diagnosticsFor(uri, "stale reopen diagnostic") },
+          })
+        }, 250)
+      }
+      return
+    }
     if (burst) {
       send({
         jsonrpc: "2.0",
@@ -225,6 +248,24 @@ function handle(message) {
     docs.set(uri, params.contentChanges?.at(-1)?.text ?? docs.get(uri))
     if (pullMode) return
     if (hang) return
+    if (outOfOrderPush) {
+      const version = params.textDocument?.version
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri, ...(typeof version === "number" ? { version } : {}), diagnostics: diagnosticsFor(uri) },
+      })
+      if (typeof version === "number") {
+        setTimeout(() => {
+          send({
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: { uri, version: version - 1, diagnostics: diagnosticsFor(uri, "stale diagnostic") },
+          })
+        }, 10)
+      }
+      return
+    }
     send({
       jsonrpc: "2.0",
       method: "textDocument/publishDiagnostics",
