@@ -1292,6 +1292,48 @@ it.live("keeps newer diagnostics when overlapping pulls settle out of order", ()
   }),
 )
 
+it.live("drops an in-flight pull that started before the document was cleared", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "cleared-in-flight.fake")
+    const pullLog = path.join(location.directory, "cleared-in-flight-pull.log")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-cleared-in-flight",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--sync-none",
+          "--severity=1",
+          "--message=stale pull diagnostic",
+          "--delay-primary=150",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const pending = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(Effect.forkChild)
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    yield* Effect.promise(() => fs.writeFile(file, "two"))
+    yield* service.touch(file)
+    expect(yield* Fiber.join(pending)).toEqual([])
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
 it.live("sends the static diagnosticProvider identifier on document pulls", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service

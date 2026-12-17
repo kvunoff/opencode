@@ -233,6 +233,9 @@ const routes: Record<string, { status: number; body: unknown }> = {
   "/api/permission/request": listed([{ id: "per_1", sessionID: "ses_a", action: "bash", resources: [] }]),
   "/api/websearch/provider": listed([]),
   "/api/experimental/usage/limits": listed(null),
+  "/api/experimental/lsp/status": listed([
+    { name: "typescript", running: 1, roots: [{ root: ".", state: "connected" }] },
+  ]),
 }
 
 // Per event type: the IDs of the loaded state, and fields the minimal sample leaves out.
@@ -393,6 +396,7 @@ async function run(event: OpenCodeEvent, loaded: boolean) {
         command: data.location.command.list(location),
         config: data.location.config.list(location),
         integration: data.location.integration.list(location),
+        lspStatus: data.location.lsp.status.list(location),
         mcpServer: data.location.mcp.server.list(location),
         mcpResource: data.location.mcp.resource.list(location),
         model: data.location.model.list(location),
@@ -439,8 +443,8 @@ async function run(event: OpenCodeEvent, loaded: boolean) {
   const before = requests.length
   apply(event)
   await settle()
-  // `mcp.status.changed` reads once its burst has been quiet for `settleMs`.
-  if (event.type === "mcp.status.changed") {
+  // `mcp.status.changed` and `lsp.updated` read once their bursts have been quiet for `settleMs`.
+  if (event.type === "mcp.status.changed" || event.type === "lsp.updated") {
     await Bun.sleep(200)
     await settle()
   }

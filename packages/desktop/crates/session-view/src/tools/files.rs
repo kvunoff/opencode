@@ -436,11 +436,11 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     write_file_disclosure_key(&mut k, group, shown);
     // Until pressed, `default_open` decides: Timeline detail's Edits, or shut in Changed files.
     let open = crate::disclosure::is_open(s, &k, default_open);
-    let first_entry = &item.entries[0];
-    let owner = first_entry.call;
+    let latest_entry = &item.entries[item.entries.len() - 1];
+    let owner = latest_entry.call;
     let owner_sum = owner.summary();
     let diag_file = owner_sum.input.path().unwrap_or(item.path);
-    let errors = first_entry
+    let errors = latest_entry
         .check_diagnostics
         .then(|| diagnostics(p, owner_sum.diagnostics(), diag_file))
         .flatten();

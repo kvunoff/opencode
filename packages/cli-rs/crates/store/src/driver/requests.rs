@@ -1022,6 +1022,15 @@ fn form_client(client: &Client, owner: &str, location: Option<&Location>) -> Cli
     }
 }
 
+// An older server does not have the LSP status route; as in TS, a 404 or a non-JSON answer reads as none.
+fn missing_endpoint(error: &opencode_api::error::Error) -> bool {
+    matches!(
+        error,
+        opencode_api::error::Error::UnexpectedStatus { status: 404 }
+            | opencode_api::error::Error::UnsupportedContentType(_)
+    )
+}
+
 async fn load(
     client: &Client,
     catalog: Catalog,
@@ -1055,8 +1064,13 @@ async fn load(
             ((&response.location).into(), Loaded::Integration(response.data.into()))
         }
         Catalog::LspStatus => {
-            let response = client.experimental_lsp_status(&ExperimentalLspStatusInput { location: query }).await?;
-            ((&response.location).into(), Loaded::LspStatus(response.data.into()))
+            match client.experimental_lsp_status(&ExperimentalLspStatusInput { location: query }).await {
+                Ok(response) => ((&response.location).into(), Loaded::LspStatus(response.data.into())),
+                Err(error) if missing_endpoint(&error) => {
+                    (Location::new(location.directory.clone()), Loaded::LspStatus(Vec::new().into()))
+                }
+                Err(error) => return Err(error),
+            }
         }
         Catalog::McpServer => {
             let response = client.mcp_list(&McpListInput { location: query }).await?;

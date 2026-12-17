@@ -243,6 +243,8 @@ export class Client {
   private readonly pushDiagnostics = new Map<string, unknown[]>()
   private readonly pullDiagnostics = new Map<string, unknown[]>()
   private readonly pullScopes = new Map<string, PullScope>()
+  private readonly pullCleared = new Map<string, number>()
+  private pullClearedAll = 0
   private pullGeneration = 0
   private readonly published = new Map<string, { at: number; version?: number }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
@@ -934,12 +936,21 @@ export class Client {
     return JSON.stringify([scope.kind, scope.channel, uri ?? ""])
   }
 
+  private pullClearedAt(uri: string) {
+    return Math.max(this.pullClearedAll, this.pullCleared.get(uri) ?? 0)
+  }
+
   private clearPullDiagnostics(uri?: string) {
     if (uri === undefined) {
+      this.pullGeneration++
+      this.pullClearedAll = this.pullGeneration
+      this.pullCleared.clear()
       this.pullScopes.clear()
       this.pullDiagnostics.clear()
       return
     }
+    this.pullGeneration++
+    this.pullCleared.set(uri, Math.max(this.pullCleared.get(uri) ?? 0, this.pullGeneration))
     for (const [key, scope] of this.pullScopes) {
       if (scope.kind === "document" && scope.uri === uri) {
         this.pullScopes.delete(key)
@@ -959,6 +970,7 @@ export class Client {
         channels.set(scope.channel, entries)
       }
       for (const [uri, entry] of scope.diagnostics) {
+        if (entry.seq <= this.pullClearedAt(uri)) continue
         const current = entries.get(uri)
         if (!current || entry.seq > current.seq) {
           entries.set(uri, { seq: entry.seq, diagnostics: entry.diagnostics.slice() })
@@ -1064,6 +1076,7 @@ export class Client {
   }
 
   private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>, generation: number) {
+    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return
     const workspace = this.pullScopes.get(this.pullScopeKey({ kind: "workspace", channel }))
     if (workspace && workspace.generation > generation) return
     const key = this.pullScopeKey({ kind: "document", channel }, uri)
@@ -1077,11 +1090,14 @@ export class Client {
     const documents = record(report.relatedDocuments)
     if (documents) {
       for (const [target, raw] of Object.entries(documents)) {
+        if (generation <= this.pullClearedAt(target)) continue
         const relatedReport = record(raw)
         if (!relatedReport) continue
         if (relatedReport.kind === "unchanged") {
           const previousEntry = previousDiagnostics?.get(target)
-          if (previousEntry) next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+          if (previousEntry) {
+            next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+          }
           continue
         }
         if (Array.isArray(relatedReport.items)) {
@@ -1095,6 +1111,7 @@ export class Client {
   }
 
   private updateWorkspacePullScope(channel: string, report: Record<string, unknown>, generation: number) {
+    if (generation <= this.pullClearedAll) return
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
     if (previous && previous.generation > generation) return
@@ -1105,9 +1122,12 @@ export class Client {
         const item = record(raw)
         const target = item?.uri
         if (typeof target !== "string") continue
+        if (generation <= this.pullClearedAt(target)) continue
         if (item?.kind === "unchanged") {
           const previousEntry = previousDiagnostics?.get(target)
-          if (previousEntry) next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+          if (previousEntry) {
+            next.set(target, { seq: generation, diagnostics: previousEntry.diagnostics })
+          }
           continue
         }
         if (Array.isArray(item?.items)) {

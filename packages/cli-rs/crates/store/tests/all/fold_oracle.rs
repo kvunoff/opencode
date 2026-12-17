@@ -108,11 +108,11 @@ async fn fold(routes: &Value, event: &Value, loaded: bool) -> Value {
         quiet(&data, &requests).await;
     }
     let before = requests.len();
-    let mcp = event["type"] == "mcp.status.changed";
+    let settle = matches!(event["type"].as_str(), Some("mcp.status.changed" | "lsp.updated"));
     data.apply([Payload::read(event.to_string(), &data.remote().wanted()).unwrap()]);
     quiet(&data, &requests).await;
-    // `mcp.status.changed` reads once its burst has been quiet for `SETTLE`.
-    if mcp {
+    // `mcp.status.changed` and `lsp.updated` read once their bursts have been quiet for `SETTLE`.
+    if settle {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         quiet(&data, &requests).await;
     }
@@ -182,6 +182,7 @@ fn location_json(state: &State, location: &Location) -> Value {
         put("command", data.command.as_deref().map(|value| json!(value)));
         put("config", data.config.as_deref().map(|value| json!(value)));
         put("integration", data.integration.as_deref().map(|value| json!(value)));
+        put("lspStatus", data.lsp_status.as_deref().map(|value| json!(value)));
         put("mcpServer", data.mcp_server.as_deref().map(|value| json!(value)));
         put("mcpResource", data.mcp_resource.as_deref().map(|value| json!(value)));
         put("model", data.model.as_deref().map(|value| json!(value)));

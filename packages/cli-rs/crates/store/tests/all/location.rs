@@ -737,3 +737,36 @@ async fn an_optimistic_session_takes_the_project_of_its_location() {
     let (id, _request) = data.session_create(CreateSession::default());
     assert_eq!(data.read(|state| state.session(&id).map(|info| info.project_id.0.clone())), Some("prj_known".into()));
 }
+
+#[tokio::test(flavor = "local")]
+async fn location_sync_treats_a_missing_lsp_status_endpoint_as_empty() {
+    let requests = Log::<String>::default();
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            log.push(req.path.clone());
+            async move {
+                match req.path.as_str() {
+                    "/api/location" => ok(public("/project")),
+                    "/api/vcs" => ok(json!({ "location": public("/project"), "data": { "branch": {} } })),
+                    "/api/mcp/resource" => ok(json!({
+                        "location": public("/project"), "data": { "resources": [], "templates": [] },
+                    })),
+                    "/api/experimental/lsp/status" => Reply::Text(404, "404 page not found".into()),
+                    _ => ok(json!({ "location": public("/project"), "data": [] })),
+                }
+            }
+        }),
+        Options::default(),
+    );
+    data.location_sync(None).await.unwrap();
+    assert!(requests.get().iter().any(|path| path == "/api/experimental/lsp/status"));
+    assert!(data.read(|state| state.location(None).unwrap().lsp_status.as_ref().unwrap().is_empty()));
+}
+
+#[tokio::test(flavor = "local")]
+async fn lsp_status_propagates_non_missing_errors() {
+    let data = data(handler(|_req: Req| async { Reply::Json(500, json!({ "message": "boom" })) }), Options::default());
+    assert!(data.catalog_sync(Catalog::LspStatus, None).await.is_err());
+    assert!(data.read(|state| state.location(None).map_or(true, |data| data.lsp_status.is_none())));
+}

@@ -46,16 +46,17 @@ impl Touched {
 
 /// What changed of one location: its info, its web search providers, and its catalogs, a bit per [`Catalog`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Parts(u16);
+pub struct Parts(u32);
 
 impl Parts {
-    pub const INFO: Self = Self(1 << 13);
-    pub const WEBSEARCH: Self = Self(1 << 14);
+    pub const ALL: Self = Self(u32::MAX);
+    pub const INFO: Self = Self(1 << 24);
+    pub const WEBSEARCH: Self = Self(1 << 25);
 
     pub const fn catalogs(catalogs: &[Catalog]) -> Self {
         let (mut bits, mut index) = (0, 0);
         while index < catalogs.len() {
-            bits |= 1 << catalogs[index] as u16;
+            bits |= 1u32 << catalogs[index] as u32;
             index += 1;
         }
         Self(bits)
@@ -273,7 +274,7 @@ impl<'a> Changes<'a> {
     }
 
     pub fn location(&self, location: &Location) -> bool {
-        self.location_parts(location, Parts(u16::MAX))
+        self.location_parts(location, Parts::ALL)
     }
 
     /// Any of `parts` of `location` changed.
@@ -394,5 +395,35 @@ impl State {
             }
             _ => self.touch(owner, Touched::FORMS),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_bits_do_not_collide_with_location_flags() {
+        for catalog in [
+            Catalog::Vcs,
+            Catalog::UsageLimits,
+            Catalog::Agent,
+            Catalog::Command,
+            Catalog::Config,
+            Catalog::LspStatus,
+            Catalog::Integration,
+            Catalog::McpServer,
+            Catalog::McpResource,
+            Catalog::Model,
+            Catalog::Provider,
+            Catalog::Reference,
+            Catalog::Skill,
+            Catalog::Shell,
+        ] {
+            let bit = Parts::catalogs(&[catalog]);
+            assert!(!bit.any(Parts::INFO), "{catalog:?}");
+            assert!(!bit.any(Parts::WEBSEARCH), "{catalog:?}");
+        }
+        assert_ne!(Parts::catalogs(&[Catalog::Shell]), Parts::INFO);
     }
 }
