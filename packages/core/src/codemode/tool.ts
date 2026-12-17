@@ -718,9 +718,11 @@ export const create = (options: {
         yield* Ref.set(trailing, false)
         yield* Ref.set(publishedAt, yield* Clock.currentTimeMillis)
         const changed = diffs.files()
+        const progressDiagnostics = executeDiagnostics(calls)
         yield* context.progress({
           toolCalls: calls.slice(),
           ...(changed.length > 0 ? { files: changed } : {}),
+          ...(progressDiagnostics ? { diagnostics: progressDiagnostics } : {}),
         })
       })
       const record = (update: (items: Array<ExecuteCall>) => void) =>
@@ -902,10 +904,12 @@ export const create = (options: {
           })),
         ]
         const changed = diffs.files()
+        const diagnostics = executeDiagnostics(toolCalls)
         const metadata: Metadata = {
           toolCalls,
           ...(value.error ? { error: true } : {}),
           ...(changed.length > 0 ? { files: changed } : {}),
+          ...(diagnostics ? { diagnostics } : {}),
         }
         return { output: value, content, metadata }
       }).pipe(Scope.provide(scope), Effect.ensuring(Scope.close(scope, Exit.void)))
@@ -1494,6 +1498,33 @@ function rowMetadata(metadata: Metadata | undefined) {
   if (Object.keys(rest).length === 0) return
   // An object stays one through the JSON round trip, so the cast is a boundary fact.
   return jsonValue(rest) as Record<string, typeof Schema.Json.Type> | undefined
+}
+
+// File-tool diagnostics ride each inner call's metadata; the execute call also exposes them at the top level so
+// script file cards in TUI and desktop can render errors by path without walking nested calls.
+function executeDiagnostics(calls: readonly ExecuteCall[]) {
+  const diagnostics = new Map<string, unknown[]>()
+  for (const call of calls) {
+    // Write and edit omit diagnostics when clean, so an earlier call's errors for their path are stale.
+    if ((call.tool === "write" || call.tool === "edit") && typeof call.input?.path === "string") {
+      diagnostics.delete(call.input.path)
+    }
+    const value = call.metadata?.diagnostics
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue
+    for (const [file, items] of Object.entries(value as Record<string, unknown>)) {
+      if (!Array.isArray(items)) continue
+      const seen = new Set<string>()
+      const unique = items.filter((item) => {
+        const key = JSON.stringify(item)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      if (unique.length === 0) diagnostics.delete(file)
+      else diagnostics.set(file, unique)
+    }
+  }
+  return diagnostics.size > 0 ? Object.fromEntries(diagnostics) : undefined
 }
 
 // Rows are display only, since the tools already got the full input: each string keeps a head, and once one script's

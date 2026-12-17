@@ -10,6 +10,7 @@ const flag = (name) => args.includes(`--${name}`)
 const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
 const workspaceMode = value("workspace")
 const pullMode = workspaceMode || flag("pull") ? "static" : flag("pull-dynamic") ? "dynamic" : undefined
+const dynamicWorkspace = flag("dynamic-workspace")
 const lateRegistration = flag("register-late")
 const burst = flag("burst")
 const jsonValue = (name) => {
@@ -32,12 +33,16 @@ const initFailure = value("init-failure")
 const cwdFile = value("cwd-file")
 const watchLog = value("watch-log")
 const relatedFile = value("related-file")
+const relatedOnce = flag("related-once")
 const pullUnchanged = flag("pull-unchanged")
 const syncNone = flag("sync-none")
+const ignoreIdentifier = flag("ignore-identifier")
+const workspaceHide = value("workspace-hide")
 if (cwdFile) fs.appendFileSync(cwdFile, process.cwd() + "\n")
 const docs = new Map()
 let registered = false
 let documentPulls = 0
+let workspacePulls = 0
 
 const send = (payload) => {
   const body = Buffer.from(JSON.stringify(payload))
@@ -127,7 +132,7 @@ function handle(message) {
             {
               id: "pull-1",
               method: "textDocument/diagnostic",
-              registerOptions: { identifier: "fake", workspaceDiagnostics: false },
+              registerOptions: { identifier: "fake", workspaceDiagnostics: dynamicWorkspace },
             },
           ],
         },
@@ -157,7 +162,7 @@ function handle(message) {
             {
               id: "pull-1",
               method: "textDocument/diagnostic",
-              registerOptions: { identifier: "fake", workspaceDiagnostics: false },
+              registerOptions: { identifier: "fake", workspaceDiagnostics: dynamicWorkspace },
             },
           ],
         },
@@ -218,13 +223,14 @@ function handle(message) {
   if (method === "textDocument/diagnostic") {
     const uri = params.textDocument?.uri
     if (hang) return
+    if (ignoreIdentifier && params.identifier !== undefined) return
     if (errorMethod === method) return error(message.id, method)
     if (workspaceMode === "only") return respond(message.id, { kind: "full", items: [] })
     documentPulls++
     if (pullUnchanged && documentPulls > 1) {
       return respond(message.id, { kind: "unchanged", resultId: "fake-result" })
     }
-    const relatedDocuments = relatedFile
+    const relatedDocuments = relatedFile && !(relatedOnce && documentPulls > 1)
       ? {
           [pathToFileURL(path.resolve(relatedFile)).href]: {
             kind: "full",
@@ -241,8 +247,12 @@ function handle(message) {
   if (method === "workspace/diagnostic") {
     if (hang) return
     if (errorMethod === method) return error(message.id, method)
+    workspacePulls++
+    const hidden = workspaceHide && workspacePulls > 1 ? pathToFileURL(path.resolve(workspaceHide)).href : undefined
     return respond(message.id, {
-      items: [...docs.keys()].map((uri) => ({ uri, items: diagnosticsFor(uri) })),
+      items: [...docs.keys()]
+        .filter((uri) => uri !== hidden)
+        .map((uri) => ({ uri, items: diagnosticsFor(uri) })),
     })
   }
   if (errorMethod === method) return error(message.id, method)

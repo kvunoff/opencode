@@ -246,7 +246,7 @@ fn script_entry<'a>(c: Call<'a>, msg: &'a str, f: &'a opencode_kit::model::ToolF
         call: c, path: &f.file, kind: Kind::from_status(f.status),
         additions: f.additions, deletions: f.deletions,
         source,
-        check_diagnostics: false,
+        check_diagnostics: true,
     }
 }
 

@@ -594,6 +594,60 @@ describe("Bun", () => {
     expect(reads).toEqual(["notes.txt", "notes.txt"])
   })
 
+  test("execute exposes script file diagnostics in progress and final metadata", async () => {
+    const diagnostic = (message: string) => ({
+      severity: 1,
+      message,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    })
+    const edit: Info = {
+      name: "edit",
+      description: "Edit a file",
+      input: Schema.Struct({ path: Schema.String }),
+      output: Schema.String,
+      execute: ({ path }) =>
+        Effect.succeed({
+          output: `Edited ${path}`,
+          metadata: { diagnostics: { [path]: [diagnostic(`${path} problem`)] } },
+        }),
+    }
+    const write: Info = {
+      name: "write",
+      description: "Write a file",
+      input: Schema.Struct({ path: Schema.String }),
+      output: Schema.String,
+      execute: ({ path }) => Effect.succeed({ output: `Wrote ${path}` }),
+    }
+    const pause: Info = {
+      name: "pause",
+      description: "Pause",
+      input: Schema.Struct({}),
+      output: Schema.String,
+      execute: () => Effect.sleep("150 millis").pipe(Effect.as({ output: "ok" })),
+    }
+    const progress: Array<Tool.Metadata> = []
+    const result = await Effect.runPromise(
+      createCodeMode(new Map([["edit", edit], ["write", write], ["pause", pause]])).execute(
+        {
+          code: `await tools.edit({ path: "first.fake" })
+            await tools.edit({ path: "second.fake" })
+            await tools.pause({})
+            await tools.write({ path: "first.fake" })`,
+        },
+        { ...context, progress: (update) => Effect.sync(() => progress.push(update)) },
+      ),
+    )
+    const first = { "first.fake": [diagnostic("first.fake problem")] }
+    const second = { "second.fake": [diagnostic("second.fake problem")] }
+    const expected = { ...first, ...second }
+    expect(result.metadata?.diagnostics).toEqual(second)
+    expect(progress.some((update) => JSON.stringify(update.diagnostics) === JSON.stringify(expected))).toBe(true)
+    expect(progress.find((update) => update.diagnostics)?.toolCalls.slice(0, 2)).toMatchObject([
+      { tool: "edit", input: { path: "first.fake" }, metadata: { diagnostics: first } },
+      { tool: "edit", input: { path: "second.fake" }, metadata: { diagnostics: second } },
+    ])
+  })
+
   test("a namespaced tool named like a file tool records no changes", async () => {
     const tool = (name: string, namespace?: string): Info => ({
       name,

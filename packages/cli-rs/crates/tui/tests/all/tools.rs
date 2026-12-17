@@ -882,6 +882,44 @@ fn execute_shows_the_files_its_script_changed_below_it() {
 
 /// A patch's deleted file shows its counts, nothing for none; an update without hunks shows its counts.
 #[test]
+fn patch_and_execute_blocks_show_file_diagnostics() {
+    let patch = "--- src/a.rs\n+++ src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    let messages = turn(vec![
+        timed(
+            "c1",
+            "apply_patch",
+            completed(
+                json!({ "patchText": "*** Begin Patch" }),
+                "",
+                json!({
+                    "files": [{ "file": "src/a.rs", "type": "update", "patch": patch, "additions": 1, "deletions": 1 }],
+                    "diagnostics": { "src/a.rs": [
+                        { "severity": 1, "message": "patch problem", "range": { "start": { "line": 1, "character": 2 } } },
+                    ] },
+                }),
+            ),
+        ),
+        timed(
+            "c2",
+            "execute",
+            completed(
+                json!({ "code": "await edit()" }),
+                "",
+                json!({
+                    "toolCalls": [],
+                    "files": [{ "file": "src/b.rs", "status": "modified", "patch": patch, "additions": 1, "deletions": 1 }],
+                    "diagnostics": { "src/b.rs": [
+                        { "severity": 1, "message": "script problem", "range": { "start": { "line": 0, "character": 1 } } },
+                    ] },
+                }),
+            ),
+        ),
+    ]);
+    let h = open(100, 60, messages, Vec::new());
+    h.wait_for_all(&["Error [2:3] patch problem", "Error [1:2] script problem"]);
+}
+
+#[test]
 fn a_patch_without_a_diff_shows_its_counts_like_a_script() {
     let messages = turn(vec![timed(
         "c1",

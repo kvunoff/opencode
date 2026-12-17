@@ -69,7 +69,7 @@ impl Write {
         self.paints.keep(move |theme| {
             numbered.fg(theme.text.muted);
         });
-        if let Some(errors) = diagnostics::view(cx, &props.metadata, path, &self.paints) {
+        if let Some(errors) = diagnostics::view(cx, props.metadata.get("diagnostics"), path, &self.paints) {
             children.add(&errors);
         }
         self.block.show_children(true);

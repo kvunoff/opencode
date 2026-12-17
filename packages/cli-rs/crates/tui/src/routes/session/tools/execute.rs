@@ -175,11 +175,26 @@ impl Execute {
         // file has no patch. Its error and permission request stay on its own row, so its changes take no part.
         let files = patch::parse_script_changes(props.metadata.get("files"));
         let (view, wrap) = patch::diff_layout(cx, content_width(cx));
-        let shown = ShownFiles { files: patch::files_fingerprint(&files), view, wrap, width: content_width(cx) };
+        let shown = ShownFiles {
+            files: patch::files_fingerprint(&files),
+            view,
+            wrap,
+            width: content_width(cx),
+            diagnostics: props.metadata.get("diagnostics").cloned(),
+        };
         if inner.shown_files.borrow().as_ref() != Some(&shown) {
             inner.files.clear();
             inner.paints.clear();
-            let blocks = patch::file_blocks(cx, &files, view, wrap, false, shown.width, &inner.paints);
+            let blocks = patch::file_blocks(
+                cx,
+                &files,
+                view,
+                wrap,
+                false,
+                shown.width,
+                shown.diagnostics.as_ref(),
+                &inner.paints,
+            );
             for block in &blocks {
                 inner.files.add(block.root());
             }
@@ -204,6 +219,7 @@ struct ShownFiles {
     view: opentui::widget::DiffView,
     wrap: WrapMode,
     width: i64,
+    diagnostics: Option<Value>,
 }
 
 struct Call(Rc<CallInner>);

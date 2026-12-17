@@ -3,6 +3,7 @@
 use opencode_local::cli_config::{DiffView as ConfigDiffView, DiffWrap};
 use opentui::widget::DiffView;
 
+use super::diagnostics;
 use super::dispatch::{
     Block, BlockColors, BlockTool, Header, Props, Status, content_width, fingerprint, format_path, number,
 };
@@ -24,6 +25,7 @@ enum Shown {
         files: u64,
         view: DiffView,
         wrap: WrapMode,
+        diagnostics: Option<Value>,
         common: Common,
     },
     Applied {
@@ -99,8 +101,8 @@ impl Patch {
         self.root.clear();
         self.paints.clear();
         let blocks = match &shown {
-            Shown::Files { view, wrap, common, .. } => {
-                file_blocks(cx, &files, *view, *wrap, common.permission, common.width, &self.paints)
+            Shown::Files { view, wrap, diagnostics, common, .. } => {
+                file_blocks(cx, &files, *view, *wrap, common.permission, common.width, diagnostics.as_ref(), &self.paints)
             }
             Shown::Applied { applied, common } => applied
                 .iter()
@@ -155,6 +157,7 @@ pub fn file_blocks(
     wrap: WrapMode,
     permission: bool,
     width: i64,
+    diagnostics: Option<&Value>,
     paints: &Paints,
 ) -> Vec<BlockTool> {
     files
@@ -199,8 +202,16 @@ pub fn file_blocks(
                     text.as_any()
                 })
             };
+            let mut shown = false;
             if let Some(child) = child {
                 block.children().add(&child);
+                shown = true;
+            }
+            if let Some(errors) = diagnostics::view(cx, diagnostics, file.relative_path, paints) {
+                block.children().add(&errors);
+                shown = true;
+            }
+            if shown {
                 block.show_children(true);
             }
             block
@@ -268,7 +279,13 @@ fn shown(cx: &Context<'_>, props: &Props<'_>, files: &[File<'_>]) -> Shown {
     let common = Common { permission: props.permission, width: content_width(cx) };
     if !files.is_empty() {
         let (view, wrap) = diff_layout(cx, common.width);
-        return Shown::Files { files: files_fingerprint(files), view, wrap, common };
+        return Shown::Files {
+            files: files_fingerprint(files),
+            view,
+            wrap,
+            diagnostics: props.metadata.get("diagnostics").cloned(),
+            common,
+        };
     }
     let applied = applied(props.metadata.get("applied"));
     if !applied.is_empty() {

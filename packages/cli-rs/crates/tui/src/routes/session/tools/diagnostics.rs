@@ -1,6 +1,5 @@
 //! LSP error rows for file writes and edits.
 
-use indexmap::IndexMap;
 use opencode_tui_ui::theme::Paints;
 use opentui::prelude::*;
 use serde_json::Value;
@@ -44,8 +43,8 @@ pub fn parse(diagnostics: Option<&Value>, path: &str) -> Vec<Diagnostic> {
 }
 
 /// The errors as lines of error text, or `None` when there are none; `paints` restyles them.
-pub fn view(cx: &Context<'_>, metadata: &IndexMap<String, Value>, path: &str, paints: &Paints) -> Option<View> {
-    let errors = parse(metadata.get("diagnostics"), path);
+pub fn view(cx: &Context<'_>, diagnostics: Option<&Value>, path: &str, paints: &Paints) -> Option<View> {
+    let errors = parse(diagnostics, path);
     if errors.is_empty() {
         return None;
     }

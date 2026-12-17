@@ -82,12 +82,18 @@ export function resolveLspConfig(entries: readonly Entry[]) {
       (merged, [name, raw]) => {
         const item = raw as EntryValue
         const previous = merged[name]
-        merged[name] = {
-          ...previous,
-          ...item,
-          env: { ...previous?.env, ...item.env },
-          initialization: { ...previous?.initialization, ...item.initialization },
-        }
+        const next: EntryValue = { ...previous, ...item }
+        const env =
+          previous?.env !== undefined || item.env !== undefined ? { ...previous?.env, ...item.env } : undefined
+        const initialization =
+          previous?.initialization !== undefined || item.initialization !== undefined
+            ? { ...previous?.initialization, ...item.initialization }
+            : undefined
+        if (env === undefined) delete next.env
+        else next.env = env
+        if (initialization === undefined) delete next.initialization
+        else next.initialization = initialization
+        merged[name] = next
         return merged
       },
       typeof result === "object" ? { ...result } : {},

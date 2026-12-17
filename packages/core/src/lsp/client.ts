@@ -73,10 +73,24 @@ type Registration = {
   readonly registerOptions?: { readonly identifier?: string; readonly workspaceDiagnostics?: boolean }
 }
 
+type PullScope =
+  | {
+      readonly kind: "workspace"
+      readonly channel: string
+      readonly diagnostics: Map<string, unknown[]>
+    }
+  | {
+      readonly kind: "document"
+      readonly channel: string
+      readonly uri: string
+      readonly diagnostics: Map<string, unknown[]>
+    }
+
 const DIAGNOSTICS_DEBOUNCE_MS = 150
 const DIAGNOSTICS_DOCUMENT_WAIT_TIMEOUT_MS = 5_000
 const DIAGNOSTICS_FULL_WAIT_TIMEOUT_MS = 10_000
 const DIAGNOSTICS_REQUEST_TIMEOUT_MS = 3_000
+const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
 const INITIALIZE_TIMEOUT_MS = 45_000
 const SHUTDOWN_GRACE_MS = 300
 const RETRY_DELAY_MS = 100
@@ -221,6 +235,7 @@ export class Client {
   private readonly pending = new Map<number, Pending>()
   private readonly pushDiagnostics = new Map<string, unknown[]>()
   private readonly pullDiagnostics = new Map<string, unknown[]>()
+  private readonly pullScopes = new Map<string, PullScope>()
   private readonly published = new Map<string, { at: number; version?: number }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
   private readonly opened = new Map<string, { version: number; text: string }>()
@@ -327,7 +342,7 @@ export class Client {
     }
     this.session = null
     this.pushDiagnostics.clear()
-    this.pullDiagnostics.clear()
+    this.clearPullDiagnostics()
     this.published.clear()
     this.opened.clear()
     this.registrations.clear()
@@ -794,7 +809,7 @@ export class Client {
 
     if (!open) {
       this.pushDiagnostics.delete(uri)
-      this.pullDiagnostics.delete(uri)
+      this.clearPullDiagnostics(uri)
       this.sendWatchedFile(uri, FILE_CHANGE_CREATED)
       this.notify({
         jsonrpc: "2.0",
@@ -815,7 +830,7 @@ export class Client {
       this.notify({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } })
       this.opened.delete(uri)
       this.pushDiagnostics.delete(uri)
-      this.pullDiagnostics.delete(uri)
+      this.clearPullDiagnostics(uri)
       this.notify({
         jsonrpc: "2.0",
         method: "textDocument/didOpen",
@@ -906,6 +921,43 @@ export class Client {
     return { promise, cancel }
   }
 
+  private pullScopeKey(scope: Pick<PullScope, "kind" | "channel">, uri?: string) {
+    return JSON.stringify([scope.kind, scope.channel, uri ?? ""])
+  }
+
+  private clearPullDiagnostics(uri?: string) {
+    if (uri === undefined) {
+      this.pullScopes.clear()
+      this.pullDiagnostics.clear()
+      return
+    }
+    for (const [key, scope] of this.pullScopes) {
+      if (scope.kind === "document" && scope.uri === uri) {
+        this.pullScopes.delete(key)
+        continue
+      }
+      scope.diagnostics.delete(uri)
+    }
+    this.rebuildPullDiagnostics()
+  }
+
+  private rebuildPullDiagnostics() {
+    const merged = new Map<string, unknown[]>()
+    for (const scope of this.pullScopes.values()) {
+      for (const [uri, diagnostics] of scope.diagnostics) {
+        if (diagnostics.length === 0) continue
+        const existing = merged.get(uri) ?? []
+        existing.push(...diagnostics)
+        merged.set(uri, existing)
+      }
+    }
+    this.pullDiagnostics.clear()
+    for (const [uri, diagnostics] of merged) {
+      const unique = dedupeDiagnostics(diagnostics)
+      if (unique.length > 0) this.pullDiagnostics.set(uri, unique)
+    }
+  }
+
   private async pull(uri: string, timeoutMs: number, mode: "document" | "full") {
     const deadline = Date.now() + timeoutMs
     let handled = false
@@ -913,37 +965,122 @@ export class Client {
     const results: unknown[] = []
     const documentSupported = this.staticPull || this.documentPullSupported()
     const workspaceSupported = mode === "full" && this.workspacePullSupported()
-    let workspaceForUri: unknown[] | undefined
     if (workspaceSupported) {
       try {
-        const workspace = await this.pullWorkspaceDiagnostics(deadline)
+        await this.pullWorkspaceDiagnostics(deadline)
         handled = true
-        for (const [target, diagnostics] of workspace) this.pullDiagnostics.set(target, diagnostics)
-        if (workspace.has(uri)) {
-          workspaceForUri = workspace.get(uri)
-          results.push(...workspaceForUri!)
-        }
+        results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
         failure = failure ?? error
       }
     }
     if (documentSupported) {
       try {
-        const report = await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
-        if (report.full) {
-          const merged = dedupeDiagnostics([...(workspaceForUri ?? []), ...report.diagnostics])
-          this.pullDiagnostics.set(uri, merged)
-          results.push(...report.diagnostics)
-        } else {
-          results.push(...(this.pullDiagnostics.get(uri) ?? []))
-        }
+        await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()))
         handled = true
+        results.push(...(this.pullDiagnostics.get(uri) ?? []))
       } catch (error) {
         failure = failure ?? error
       }
     }
     if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
     return dedupeDiagnostics(results)
+  }
+
+  private async collectPullRequests(
+    requests: ReadonlyArray<{ readonly key: string; readonly request: Promise<unknown> }>,
+  ) {
+    return new Promise<{
+      successes: Array<{ readonly key: string; readonly value: unknown }>
+      failures: unknown[]
+    }>((resolve) => {
+      const successes: Array<{ readonly key: string; readonly value: unknown }> = []
+      const failures: unknown[] = []
+      let remaining = requests.length
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        if (timer) clearTimeout(timer)
+        resolve({ successes, failures })
+      }
+      const maybeFinish = () => {
+        if (remaining === 0) return finish()
+        if (successes.length === 0 || timer) return
+        timer = setTimeout(finish, DIAGNOSTICS_SECONDARY_GRACE_MS)
+        ;(timer as { unref?: () => void }).unref?.()
+      }
+      for (const { key, request } of requests) {
+        request.then(
+          (value) => {
+            remaining--
+            if (finished) return
+            successes.push({ key, value })
+            maybeFinish()
+          },
+          (error) => {
+            remaining--
+            if (finished) return
+            failures.push(error)
+            maybeFinish()
+          },
+        )
+      }
+      if (remaining === 0) finish()
+    })
+  }
+
+  private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>) {
+    const key = this.pullScopeKey({ kind: "document", channel }, uri)
+    const previous = this.pullScopes.get(key)
+    const previousDiagnostics = previous?.kind === "document" ? previous.diagnostics : undefined
+    const next = new Map<string, unknown[]>()
+    if (Array.isArray(report.items)) next.set(uri, normalizeDiagnostics(report.items))
+    const documents = record(report.relatedDocuments)
+    if (documents) {
+      for (const [target, raw] of Object.entries(documents)) {
+        const relatedReport = record(raw)
+        if (!relatedReport) continue
+        if (relatedReport.kind === "unchanged") {
+          const previousDiagnosticsForTarget = previousDiagnostics?.get(target)
+          if (previousDiagnosticsForTarget) next.set(target, previousDiagnosticsForTarget)
+          continue
+        }
+        if (Array.isArray(relatedReport.items)) next.set(target, normalizeDiagnostics(relatedReport.items))
+      }
+    }
+    // Reinsert so this source is the most recent one when related documents overlap.
+    this.pullScopes.delete(key)
+    this.pullScopes.set(key, { kind: "document", channel, uri, diagnostics: next })
+  }
+
+  private updateWorkspacePullScope(channel: string, report: Record<string, unknown>) {
+    const key = this.pullScopeKey({ kind: "workspace", channel })
+    const previous = this.pullScopes.get(key)
+    const previousDiagnostics = previous?.kind === "workspace" ? previous.diagnostics : undefined
+    const next = new Map<string, unknown[]>()
+    if (Array.isArray(report.items)) {
+      for (const raw of report.items) {
+        const item = record(raw)
+        const target = item?.uri
+        if (typeof target !== "string") continue
+        if (item?.kind === "unchanged") {
+          const previousDiagnosticsForTarget = previousDiagnostics?.get(target)
+          if (previousDiagnosticsForTarget) next.set(target, previousDiagnosticsForTarget)
+          continue
+        }
+        if (Array.isArray(item?.items)) next.set(target, normalizeDiagnostics(item.items))
+      }
+    }
+    this.pullScopes.set(key, { kind: "workspace", channel, diagnostics: next })
+    // A full workspace report covers every document for this provider, so older document reports
+    // from the same provider are stale. A document pull in this same call adds back its own report.
+    for (const [otherKey, scope] of this.pullScopes) {
+      if (otherKey !== key && scope.kind === "document" && scope.channel === channel) {
+        this.pullScopes.delete(otherKey)
+      }
+    }
   }
 
   private async pullDocumentDiagnostics(uri: string, timeoutMs: number) {
@@ -961,35 +1098,26 @@ export class Client {
           ),
       ),
     ]
-    const requests: Promise<unknown>[] = [this.requestPullDocument(uri, deadline)]
-    for (const identifier of identifiers) requests.push(this.requestPullDocument(uri, deadline, identifier))
-    const settled = await Promise.allSettled(requests)
-    const successes = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === "fulfilled")
-    if (successes.length > 0) {
-      const results: unknown[] = []
-      const related = new Map<string, unknown[]>()
-      let full = false
-      for (const success of successes) {
+    const requests = [
+      { key: "", request: this.requestPullDocument(uri, deadline) },
+      ...identifiers.map((identifier) => ({
+        key: identifier,
+        request: this.requestPullDocument(uri, deadline, identifier),
+      })),
+    ]
+    const settled = await this.collectPullRequests(requests)
+    if (settled.successes.length > 0) {
+      for (const success of settled.successes) {
         const report = record(success.value)
         if (!report) continue
         if (report.kind === "unchanged") continue
-        if (Array.isArray(report.items)) {
-          full = true
-          results.push(...normalizeDiagnostics(report.items))
-        }
-        const documents = record(report.relatedDocuments)
-        if (!documents) continue
-        for (const [target, raw] of Object.entries(documents)) {
-          const relatedReport = record(raw)
-          if (!relatedReport || relatedReport.kind === "unchanged" || !Array.isArray(relatedReport.items)) continue
-          related.set(target, normalizeDiagnostics(relatedReport.items))
-        }
+        this.updateDocumentPullScope(success.key, uri, report)
       }
-      for (const [target, diagnostics] of related) this.pullDiagnostics.set(target, diagnostics)
-      return { full, diagnostics: dedupeDiagnostics(results) }
+      this.rebuildPullDiagnostics()
+      return
     }
-    const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")
-    throw failure?.reason ?? new Error("Language server did not return diagnostics")
+    const failure = settled.failures[0]
+    throw failure ?? new Error("Language server did not return diagnostics")
   }
 
   private async pullWorkspaceDiagnostics(deadline: number) {
@@ -1006,28 +1134,24 @@ export class Client {
           ),
       ),
     ]
-    const requests: Promise<unknown>[] = [this.requestWorkspaceDiagnostic(deadline)]
-    for (const identifier of identifiers) requests.push(this.requestWorkspaceDiagnostic(deadline, identifier))
-    const settled = await Promise.allSettled(requests)
-    const successes = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === "fulfilled")
-    if (successes.length === 0) {
-      const failure = settled.find((item): item is PromiseRejectedResult => item.status === "rejected")
-      throw failure?.reason ?? new Error("Language server did not return workspace diagnostics")
+    const requests = [
+      { key: "", request: this.requestWorkspaceDiagnostic(deadline) },
+      ...identifiers.map((identifier) => ({
+        key: identifier,
+        request: this.requestWorkspaceDiagnostic(deadline, identifier),
+      })),
+    ]
+    const settled = await this.collectPullRequests(requests)
+    if (settled.successes.length === 0) {
+      const failure = settled.failures[0]
+      throw failure ?? new Error("Language server did not return workspace diagnostics")
     }
-    const results = new Map<string, unknown[]>()
-    for (const success of successes) {
+    for (const success of settled.successes) {
       const report = record(success.value)
-      if (!Array.isArray(report?.items)) continue
-      for (const raw of report.items) {
-        const item = record(raw)
-        const uri = item?.uri
-        if (typeof uri !== "string" || item?.kind === "unchanged") continue
-        const existing = results.get(uri) ?? []
-        existing.push(...normalizeDiagnostics(item?.items))
-        results.set(uri, existing)
-      }
+      if (!report) continue
+      this.updateWorkspacePullScope(success.key, report)
     }
-    return results
+    this.rebuildPullDiagnostics()
   }
 
   private async requestPullDocument(uri: string, deadline: number, identifier?: string) {
