@@ -115,6 +115,13 @@ ERROR [12:5] Type 'string' is not assignable to type 'number'.
 Unavailable servers and timeouts never fail a file edit; they are treated as
 having no diagnostics for that mutation.
 
+Servers can push diagnostics or expose pull diagnostics. When a
+`textDocument/publishDiagnostics` push includes the document `version`,
+OpenCode ignores publishes for superseded versions. Servers that omit
+`version` are still supported, but a late publish for an older document
+revision cannot be distinguished from a fresh publish and may be reported until
+the server sends an updated publish or a pull is performed.
+
 The `lsp` tool supports these operations:
 
 - `goToDefinition`, `findReferences`, `goToImplementation`

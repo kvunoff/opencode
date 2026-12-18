@@ -110,7 +110,7 @@ const DIAGNOSTICS_SECONDARY_GRACE_MS = 100
 export const MAX_OPEN_DOCUMENTS = 512
 const MAX_PULL_SCOPES = 512
 const MAX_PULL_ENTRIES = 2048
-const MAX_PULL_CLEARED = 2048
+export const MAX_PULL_CLEARED = 2048
 const MAX_PULL_ERRORS = 2048
 const MAX_PREOPEN_DIAGNOSTICS = 512
 const PREOPEN_PUSH_TTL_MS = 5_000
@@ -268,6 +268,7 @@ export class Client {
   private readonly pullCleared = new Map<string, number>()
   private readonly pullErrors = new Map<string, Map<string, { readonly generation: number; readonly error: unknown }>>()
   private pullClearedAll = 0
+  private pullClearedFloor = 0
   private pullGeneration = 0
   private readonly preopenDiagnostics = new Map<string, { readonly at: number; readonly diagnostics: unknown[] }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
@@ -1150,6 +1151,10 @@ export class Client {
     return Math.max(this.pullClearedAll, this.pullCleared.get(uri) ?? 0)
   }
 
+  private pullResultStale(uri: string, generation: number) {
+    return generation <= Math.max(this.pullClearedAt(uri), this.pullClearedFloor)
+  }
+
   private pullChannelActive(channel: string) {
     if (channel === "") {
       if (this.staticPull && !this.staticIdentifier) return true
@@ -1221,10 +1226,18 @@ export class Client {
         scope.diagnostics.delete(oldest)
       }
     }
+    // Keep clear markers for open documents so in-flight pulls detect supersession; evicted
+    // markers collapse into a floor that rejects only pulls started before the clear.
     while (this.pullCleared.size > MAX_PULL_CLEARED) {
-      const oldest = this.pullCleared.keys().next().value
-      if (oldest === undefined) break
-      this.pullCleared.delete(oldest)
+      let evicted = false
+      for (const [uri, generation] of this.pullCleared) {
+        if (this.opened.has(uri)) continue
+        this.pullClearedFloor = Math.max(this.pullClearedFloor, generation)
+        this.pullCleared.delete(uri)
+        evicted = true
+        break
+      }
+      if (!evicted) break
     }
     while (this.pullErrors.size > MAX_PULL_ERRORS) {
       const oldest = this.pullErrors.keys().next().value
@@ -1236,7 +1249,7 @@ export class Client {
 
   private recordPullError(uri: string, channel: string, generation: number, error: unknown) {
     if (!this.pullChannelActive(channel)) return
-    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return
+    if (this.pullResultStale(uri, generation)) return
     for (const scope of this.pullScopes.values()) {
       if (scope.channel !== channel) continue
       const entry = scope.diagnostics.get(uri)
@@ -1285,6 +1298,7 @@ export class Client {
     if (uri === undefined) {
       this.pullGeneration++
       this.pullClearedAll = this.pullGeneration
+      this.pullClearedFloor = 0
       this.pullCleared.clear()
       this.pullScopes.clear()
       this.pullErrors.clear()
@@ -1293,7 +1307,9 @@ export class Client {
     }
     this.pullGeneration++
     this.pullErrors.delete(uri)
-    this.pullCleared.set(uri, Math.max(this.pullCleared.get(uri) ?? 0, this.pullGeneration))
+    const cleared = Math.max(this.pullCleared.get(uri) ?? 0, this.pullGeneration)
+    this.pullCleared.delete(uri)
+    this.pullCleared.set(uri, cleared)
     for (const [key, scope] of this.pullScopes) {
       if (scope.kind === "document" && scope.uri === uri) {
         this.pullScopes.delete(key)
@@ -1443,7 +1459,7 @@ export class Client {
 
   private updateDocumentPullScope(channel: string, uri: string, report: Record<string, unknown>, generation: number) {
     if (!this.pullChannelActive(channel)) return false
-    if (generation <= this.pullClearedAll || generation <= (this.pullCleared.get(uri) ?? 0)) return false
+    if (this.pullResultStale(uri, generation)) return false
     const workspace = this.pullScopes.get(this.pullScopeKey({ kind: "workspace", channel }))
     if (workspace && workspace.generation > generation) return false
     const key = this.pullScopeKey({ kind: "document", channel }, uri)
@@ -1478,7 +1494,7 @@ export class Client {
     if (documents) {
       for (const [target, raw] of Object.entries(documents)) {
         if (!this.inWorkspaceUri(target)) continue
-        if (generation <= this.pullClearedAt(target)) continue
+        if (this.pullResultStale(target, generation)) continue
         const relatedReport = record(raw)
         if (!relatedReport) continue
         if (relatedReport.kind === "unchanged") {
@@ -1522,7 +1538,7 @@ export class Client {
     uri: string,
   ) {
     if (!this.pullChannelActive(channel)) return false
-    if (generation <= this.pullClearedAll) return false
+    if (generation <= Math.max(this.pullClearedAll, this.pullClearedFloor)) return false
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
     if (previous && previous.generation > generation) return false
@@ -1533,7 +1549,7 @@ export class Client {
         const item = record(raw)
         const target = item?.uri
         if (typeof target !== "string" || !this.inWorkspaceUri(target)) continue
-        if (generation <= this.pullClearedAt(target)) continue
+        if (this.pullResultStale(target, generation)) continue
         if (item?.kind === "unchanged") {
           const previousEntry =
             previousDiagnostics?.get(target) ?? this.latestPullEntry(channel, target)

@@ -766,6 +766,11 @@ await ctx.lsp.transform((editor) => {
 ```
 
 Positions in `definition`, `references`, `hover` and `request` are one-based.
+Diagnostics combine push and pull results. Pushes that include a document
+`version` are matched to the current revision; servers that omit `version` are
+accepted as-is because a late publish cannot be distinguished from a fresh one
+(see [LSP](/lsp)).
+
 `request` sends any LSP method, and takes `line` and `character` when the method
 targets a position.
 

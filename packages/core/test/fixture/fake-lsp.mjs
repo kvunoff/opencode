@@ -50,6 +50,7 @@ const lateReopenPush = flag("late-reopen-push")
 const versionedPush = flag("versioned-push")
 const skipPushVersion = value("skip-push-version") ? Number(value("skip-push-version")) : undefined
 const silentDidChange = flag("silent-did-change")
+const staleUnversionedChange = flag("stale-unversioned-change")
 const silentDidOpen = flag("silent-did-open")
 const silentDidOpenAfterFirst = flag("silent-did-open-after-first")
 const preopenFile = value("preopen-file")
@@ -254,6 +255,14 @@ function handle(message) {
       return
     }
     if (pullMode) return
+    if (staleUnversionedChange) {
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri: params.textDocument.uri, diagnostics: diagnosticsFor(params.textDocument.uri) },
+      })
+      return
+    }
     if (hang) return
     if (lateReopenPush) {
       const uri = params.textDocument.uri
@@ -311,6 +320,19 @@ function handle(message) {
     docs.set(uri, params.contentChanges?.at(-1)?.text ?? docs.get(uri))
     if (pullMode) return
     if (hang) return
+    if (staleUnversionedChange) {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {
+            uri,
+            diagnostics: diagnosticsFor(uri, "stale unversioned diagnostic"),
+          },
+        })
+      }, 20)
+      return
+    }
     if (outOfOrderPush) {
       const version = params.textDocument?.version
       send({

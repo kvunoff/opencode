@@ -7,7 +7,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { Lsp } from "@opencode/core/lsp"
-import { MAX_OPEN_DOCUMENTS, normalizeDiagnostic } from "@opencode/core/lsp/client"
+import { MAX_OPEN_DOCUMENTS, MAX_PULL_CLEARED, normalizeDiagnostic } from "@opencode/core/lsp/client"
 import { Diagnostic } from "@opencode/core/lsp/diagnostic"
 import { attach } from "@opencode/core/lsp/runtime-server"
 import { ConfigLspPlugin, resolveLspConfig } from "@opencode/core/config/plugin/lsp"
@@ -1934,6 +1934,78 @@ it.live("rejects an in-flight pull after the document is closed and reopened", (
   }),
 )
 
+it.live("keeps pull clear markers for open documents when the marker cache is trimmed", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "clear-cap-target.fake")
+    const others = Array.from({ length: MAX_PULL_CLEARED - 1 }, (_, index) =>
+      path.join(location.directory, `clear-cap-${index}.fake`),
+    )
+    const extra = path.join(location.directory, "clear-cap-extra.fake")
+    const extra2 = path.join(location.directory, "clear-cap-extra-2.fake")
+    const pullLog = path.join(location.directory, "clear-cap-pull.log")
+    yield* Effect.promise(() => Promise.all([file, ...others, extra, extra2].map((path) => fs.writeFile(path, "x"))))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-clear-cap",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--delay-primary=300",
+          "--message=clear marker diagnostic",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.touch(file)
+    for (const [index, other] of others.entries()) {
+      yield* service.touch(other)
+      if ((index + 1) % 200 === 0) yield* service.touch(file)
+    }
+    const waitForPulls = (expected: number) =>
+      Effect.gen(function* () {
+        let lines = 0
+        for (let attempt = 0; attempt < 100 && lines < expected; attempt++) {
+          lines = yield* Effect.promise(() =>
+            fs.readFile(pullLog, "utf8").then(
+              (text) => text.split("\n").filter((line) => line === "primary").length,
+              () => 0,
+            ),
+          )
+          if (lines < expected) yield* Effect.sleep("10 millis")
+        }
+        return lines >= expected
+      })
+    const first = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: (value) => value,
+      }),
+      Effect.forkChild,
+    )
+    expect(yield* waitForPulls(1)).toBe(true)
+    yield* service.touch(extra)
+    expect(yield* Fiber.join(first)).toMatchObject([{ message: "clear marker diagnostic" }])
+
+    const second = yield* service.diagnostics({ file, timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
+    expect(yield* waitForPulls(2)).toBe(true)
+    yield* service.invalidate(file)
+    yield* service.touch(file)
+    yield* service.touch(extra2)
+    expect(yield* Fiber.join(second)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
 it.live("keeps late secondary pull results in the cache", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
@@ -2084,6 +2156,35 @@ it.live("does not reuse an unversioned push from before a document reopen", () =
     )
     expect(String(failed)).toContain("No diagnostics from language server")
     expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
+it.live("accepts the latest unversioned push after a change as a documented limitation", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "stale-unversioned-change.fake")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-stale-unversioned-change",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--stale-unversioned-change",
+          "--message=unversioned push diagnostic",
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    expect(yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 })).toMatchObject([
+      { message: "unversioned push diagnostic" },
+    ])
+    // Without a version in publishDiagnostics, a late publish from the previous state cannot be distinguished
+    // from a fresh push; the protocol limitation is documented in the LSP docs.
+    expect(yield* service.diagnostics({ file, text: "two", timeoutMs: 1000 })).toMatchObject([
+      { message: "stale unversioned diagnostic" },
+    ])
   }),
 )
 
