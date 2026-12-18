@@ -268,7 +268,7 @@ export class Client {
   private readonly pullCleared = new Map<string, number>()
   private readonly pullErrors = new Map<string, Map<string, { readonly generation: number; readonly error: unknown }>>()
   private pullClearedAll = 0
-  private pullClearedFloor = 0
+  private readonly activePullGenerations = new Map<number, number>()
   private pullGeneration = 0
   private readonly preopenDiagnostics = new Map<string, { readonly at: number; readonly diagnostics: unknown[] }>()
   private readonly waiters = new Map<string, Set<Waiter>>()
@@ -1152,7 +1152,33 @@ export class Client {
   }
 
   private pullResultStale(uri: string, generation: number) {
-    return generation <= Math.max(this.pullClearedAt(uri), this.pullClearedFloor)
+    return generation <= this.pullClearedAt(uri)
+  }
+
+  private trackPullRequests(generation: number, count: number) {
+    if (count === 0) return
+    this.activePullGenerations.set(generation, (this.activePullGenerations.get(generation) ?? 0) + count)
+  }
+
+  private releasePullGeneration(generation: number) {
+    const current = this.activePullGenerations.get(generation)
+    if (current === undefined) return
+    if (current > 1) {
+      this.activePullGenerations.set(generation, current - 1)
+      return
+    }
+    this.activePullGenerations.delete(generation)
+    if (this.activePullGenerations.size === 0 && this.pullCleared.size > MAX_PULL_CLEARED) {
+      this.trimPullCaches()
+    }
+  }
+
+  private minActivePullGeneration() {
+    let min = Infinity
+    for (const generation of this.activePullGenerations.keys()) {
+      if (generation < min) min = generation
+    }
+    return min
   }
 
   private pullChannelActive(channel: string) {
@@ -1226,13 +1252,13 @@ export class Client {
         scope.diagnostics.delete(oldest)
       }
     }
-    // Keep clear markers for open documents so in-flight pulls detect supersession; evicted
-    // markers collapse into a floor that rejects only pulls started before the clear.
+    // Keep clear markers for open documents and for clears newer than an active pull generation
+    // so in-flight results cannot be applied after invalidation.
+    const minActive = this.minActivePullGeneration()
     while (this.pullCleared.size > MAX_PULL_CLEARED) {
       let evicted = false
       for (const [uri, generation] of this.pullCleared) {
-        if (this.opened.has(uri)) continue
-        this.pullClearedFloor = Math.max(this.pullClearedFloor, generation)
+        if (this.opened.has(uri) || generation >= minActive) continue
         this.pullCleared.delete(uri)
         evicted = true
         break
@@ -1298,7 +1324,6 @@ export class Client {
     if (uri === undefined) {
       this.pullGeneration++
       this.pullClearedAll = this.pullGeneration
-      this.pullClearedFloor = 0
       this.pullCleared.clear()
       this.pullScopes.clear()
       this.pullErrors.clear()
@@ -1368,41 +1393,47 @@ export class Client {
     if (stale) throw stale
     const deadline = Date.now() + timeoutMs
     const generation = ++this.pullGeneration
-    let handled = false
-    let failure: unknown
-    const documentSupported = this.staticPull || this.documentPullSupported()
-    const workspaceSupported = mode === "full" && this.workspacePullSupported()
-    if (workspaceSupported) {
-      try {
-        await this.pullWorkspaceDiagnostics(deadline, generation, uri)
-        handled = true
-      } catch (error) {
-        failure = failure ?? error
+    this.activePullGenerations.set(generation, (this.activePullGenerations.get(generation) ?? 0) + 1)
+    try {
+      let handled = false
+      let failure: unknown
+      const documentSupported = this.staticPull || this.documentPullSupported()
+      const workspaceSupported = mode === "full" && this.workspacePullSupported()
+      if (workspaceSupported) {
+        try {
+          await this.pullWorkspaceDiagnostics(deadline, generation, uri)
+          handled = true
+        } catch (error) {
+          failure = failure ?? error
+        }
       }
-    }
-    if (documentSupported) {
-      try {
-        await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()), generation)
-        handled = true
-      } catch (error) {
-        failure = failure ?? error
+      if (documentSupported) {
+        try {
+          await this.pullDocumentDiagnostics(uri, Math.max(1, deadline - Date.now()), generation)
+          handled = true
+        } catch (error) {
+          failure = failure ?? error
+        }
       }
+      if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
+      const changed = superseded()
+      if (changed) throw changed
+      const diagnostics = dedupeDiagnostics(this.pullDiagnostics.get(uri) ?? [])
+      if (diagnostics.length === 0 && failure !== undefined) throw failure
+      return diagnostics
+    } finally {
+      this.releasePullGeneration(generation)
     }
-    if (!handled) throw failure ?? new Error("Language server did not return diagnostics")
-    const changed = superseded()
-    if (changed) throw changed
-    const diagnostics = dedupeDiagnostics(this.pullDiagnostics.get(uri) ?? [])
-    if (diagnostics.length === 0 && failure !== undefined) throw failure
-    return diagnostics
   }
 
   private async collectPullRequests(
     requests: ReadonlyArray<{ readonly key: string; readonly request: Promise<unknown>; readonly primary?: boolean }>,
-    late?: (
+    late: (
       result:
         | { readonly ok: true; readonly key: string; readonly value: unknown }
         | { readonly ok: false; readonly key: string; readonly error: unknown },
     ) => void,
+    generation: number,
   ) {
     return new Promise<{
       successes: Array<{ readonly key: string; readonly value: unknown }>
@@ -1432,24 +1463,32 @@ export class Client {
           (value) => {
             remaining--
             if (request.primary) primaryPending--
-            if (finished) {
-              late?.({ ok: true, key: request.key, value })
-              return
+            try {
+              if (finished) {
+                late({ ok: true, key: request.key, value })
+                return
+              }
+              successes.push({ key: request.key, value })
+              const report = record(value)
+              if (report && report.kind !== "unchanged") fullSuccess = true
+              maybeFinish()
+            } finally {
+              this.releasePullGeneration(generation)
             }
-            successes.push({ key: request.key, value })
-            const report = record(value)
-            if (report && report.kind !== "unchanged") fullSuccess = true
-            maybeFinish()
           },
           (error) => {
             remaining--
             if (request.primary) primaryPending--
-            if (finished) {
-              late?.({ ok: false, key: request.key, error })
-              return
+            try {
+              if (finished) {
+                late({ ok: false, key: request.key, error })
+                return
+              }
+              failures.push(error)
+              maybeFinish()
+            } finally {
+              this.releasePullGeneration(generation)
             }
-            failures.push(error)
-            maybeFinish()
           },
         )
       }
@@ -1538,7 +1577,7 @@ export class Client {
     uri: string,
   ) {
     if (!this.pullChannelActive(channel)) return false
-    if (generation <= Math.max(this.pullClearedAll, this.pullClearedFloor)) return false
+    if (this.pullResultStale(uri, generation)) return false
     const key = this.pullScopeKey({ kind: "workspace", channel })
     const previous = this.pullScopes.get(key)
     if (previous && previous.generation > generation) return false
@@ -1631,6 +1670,7 @@ export class Client {
         this.previousResultId(provider.key, uri),
       ),
     }))
+    this.trackPullRequests(generation, requests.length)
     const late = (
       result:
         | { readonly ok: true; readonly key: string; readonly value: unknown }
@@ -1644,7 +1684,7 @@ export class Client {
       if (!report) return
       if (this.updateDocumentPullScope(result.key, uri, report, generation)) this.rebuildPullDiagnostics()
     }
-    const settled = await this.collectPullRequests(requests, late)
+    const settled = await this.collectPullRequests(requests, late, generation)
     if (settled.successes.length > 0) {
       for (const success of settled.successes) {
         const report = record(success.value)
@@ -1672,6 +1712,7 @@ export class Client {
         this.previousWorkspaceResultIds(provider.key),
       ),
     }))
+    this.trackPullRequests(generation, requests.length)
     const late = (
       result:
         | { readonly ok: true; readonly key: string; readonly value: unknown }
@@ -1685,7 +1726,7 @@ export class Client {
       if (!report) return
       if (this.updateWorkspacePullScope(result.key, report, generation, uri)) this.rebuildPullDiagnostics()
     }
-    const settled = await this.collectPullRequests(requests, late)
+    const settled = await this.collectPullRequests(requests, late, generation)
     if (settled.successes.length === 0) {
       const failure = settled.failures[0]
       throw failure ?? new Error("Language server did not return workspace diagnostics")

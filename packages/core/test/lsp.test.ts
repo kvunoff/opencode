@@ -2159,6 +2159,58 @@ it.live("does not reuse an unversioned push from before a document reopen", () =
   }),
 )
 
+it.live("does not reject in-flight pulls when newer clear markers are trimmed", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const target = path.join(location.directory, "pull-floor-target.fake")
+    const files = Array.from({ length: MAX_PULL_CLEARED }, (_, index) =>
+      path.join(location.directory, `pull-floor-${index}.fake`),
+    )
+    const pullLog = path.join(location.directory, "pull-floor-pull.log")
+    yield* Effect.promise(() => Promise.all([target, ...files].map((file) => fs.writeFile(file, "x"))))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-pull-floor",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--delay-primary=1500",
+          "--message=floor diagnostic",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    yield* service.touch(target)
+    const pending = yield* service.diagnostics({ file: target, timeoutMs: 10000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: (value) => value,
+      }),
+      Effect.forkChild,
+    )
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    for (const [index, file] of files.entries()) {
+      yield* service.touch(file)
+      if ((index + 1) % 100 === 0) yield* service.touch(target)
+    }
+    expect(yield* Fiber.join(pending)).toMatchObject([{ message: "floor diagnostic" }])
+    expect(service.diagnosticsAll()[target]).toMatchObject([{ message: "floor diagnostic" }])
+  }),
+)
+
 it.live("accepts the latest unversioned push after a change as a documented limitation", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
