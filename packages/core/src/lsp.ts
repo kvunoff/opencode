@@ -247,7 +247,7 @@ const layer = Layer.effect(
     }
     const retireClient = (key: string, entry: ClientEntry) => {
       clients.delete(key)
-      retired.add(entry.client)
+      if (entry.client.usable) retired.add(entry.client)
       entry.client.retire()
     }
     const trimClients = (keep: string) => {

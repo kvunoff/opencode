@@ -1340,10 +1340,12 @@ export class Client {
   }
 
   private async pull(uri: string, timeoutMs: number, mode: "document" | "full", version?: number) {
-    const superseded = () =>
-      version !== undefined && this.opened.get(uri)?.version !== version
-        ? new Error("Document changed while waiting for diagnostics")
-        : undefined
+    const superseded = () => {
+      if (version === undefined) return undefined
+      const open = this.opened.get(uri)
+      if (open?.version === version && open.stale !== true) return undefined
+      return new Error("Document changed while waiting for diagnostics")
+    }
     const stale = superseded()
     if (stale) throw stale
     const deadline = Date.now() + timeoutMs
