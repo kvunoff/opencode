@@ -22,8 +22,6 @@ pub mod diagram;
 pub mod disclosure;
 pub mod experiments;
 pub mod dock;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod fixture;
 pub mod fold;
 pub mod follow;
 pub mod genui;
@@ -41,8 +39,6 @@ pub mod returning;
 pub mod run_state;
 pub mod session_chips;
 pub mod sources_chip;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod story;
 pub mod style;
 pub mod subagent_card;
 mod table_fmt;
@@ -96,6 +92,14 @@ use rune_knobs::Knobs;
 
 mod view_state;
 pub use view_state::ViewState;
+
+/// The path base used by each kind of timeline file row.
+pub enum ChangedFile {
+    /// An inline tool result and the call whose snapshot can disambiguate it.
+    Edit { path: String, call: String },
+    /// A Git snapshot path, relative to the worktree.
+    Turn(String),
+}
 
 /// Host state and callbacks required by interactive timeline parts and overlays.
 pub trait TimelineHost: Sized + 'static {
@@ -259,11 +263,6 @@ pub trait TimelineHost: Sized + 'static {
     fn session_waiting(&self, _session: &str) -> Option<working::Waiting> {
         None
     }
-    /// How many subagents alone keep session `session` live: its own turn has stopped and it
-    /// waits to hear back from them, which its status line says in place of Working.
-    fn subagents_awaited(&self, _session: &str) -> usize {
-        0
-    }
     /// Short description of the work an explicit background wait is watching.
     fn background_wait_detail(&self, _session: &str) -> Option<String> { None }
     fn session_revert(&self, _session: &str) -> Option<&str> { None }
@@ -339,6 +338,8 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_media_version(&self, _session: &str) -> u64 { 0 }
     fn reply_media_width(&self) -> f32 { self.content_width() }
     fn reply_index(&self, _session: &str) -> Option<&media::index::ReplyIndex> { None }
+    /// Return false to let the gallery expand inline when a host has no Media panel.
+    fn open_turn_media(&mut self, _session: &str, _messages: &[String], _tx: &mut Tx) -> bool { false }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
     fn load_reply_media(&mut self, _kind: media::ClipKind, _key: &media::ClipKey, _token: u64, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> media::ReplyMediaLoad { media::ReplyMediaLoad::Failed }
 
@@ -421,9 +422,12 @@ pub trait TimelineHost: Sized + 'static {
     /// A button beside call `call`'s row in session `session`: it opens what the call touched in
     /// the host's side panel (a read file at its lines); `None` for none. A press on the row
     /// itself opens the call inline. Rest its glyph hidden with `group_opacity(0.0, 1.0)`, so it
-    /// shows while the tool is hovered and stays pressable. An edit card's file rows take none,
-    /// as Desktop's `accordion-trigger` has none.
+    /// shows while the tool is hovered and stays pressable. Edit cards use `changed_file_actions` instead.
     fn tool_row_action(&self, _p: &palette::Pal, _session: &str, _call: &tools::Call) -> Option<El> {
+        None
+    }
+    /// An optional 24 pt menu button for a non-deleted inline edit or Changed files row.
+    fn changed_file_actions(&self, _p: &palette::Pal, _session: &str, _file: ChangedFile, _row: &str) -> Option<El> {
         None
     }
     /// Included in a tool row's memo key: what [`Self::tool_row_action`] shows for call `id` can
@@ -483,6 +487,10 @@ pub trait TimelineHost: Sized + 'static {
     const HAS_CHIP_PREVIEW: bool = false;
     fn chip_preview(&self) -> Option<&session_chips::preview::ChipPreview> {
         None
+    }
+    /// Non-subscribing read for polls and hover/dismiss handlers.
+    fn chip_preview_untracked(&self) -> Option<&session_chips::preview::ChipPreview> {
+        self.chip_preview()
     }
     fn chip_preview_mut(&mut self) -> Option<&mut session_chips::preview::ChipPreview> {
         None
@@ -597,6 +605,11 @@ pub trait TimelineHost: Sized + 'static {
     fn full_codemode(&self, _session: &str) -> bool {
         false
     }
+    fn mcp_apps_enabled(&self, _session: &str) -> bool { false }
+    fn mcp_apps_stamp(&self, _session: &str) -> u64 { 0 }
+    fn render_mcp_apps(&self, _p: &palette::Pal, _session: &str, _call: &tools::Call<'_>) -> Option<El> { None }
+    fn mcp_apps_height(&self, _session: &str, _call: &tools::Call<'_>) -> f32 { 0.0 }
+
     /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
     /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
     fn flatten_code_mode(&self) -> bool {

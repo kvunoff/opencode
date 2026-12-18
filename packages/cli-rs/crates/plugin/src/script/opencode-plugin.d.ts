@@ -2202,9 +2202,17 @@ declare module "opencode:plugin" {
     text: string
     language?: string
     duration?: number
+    segments?: GenerateTranscriptionTiming[]
+    words?: GenerateTranscriptionTiming[]
     cost?: MoneyUSD
     tokens?: GenerateUsage
     native?: GenerateNative
+  }
+
+  export type GenerateTranscriptionTiming = {
+    text: string
+    startSeconds: number
+    endSeconds: number
   }
 
   /** Token counts, when the provider reports them */
@@ -5224,8 +5232,10 @@ declare module "opencode:plugin" {
         transcription: (input: {
           model: ModelRef
           audio: GenerateFile
+          images?: GenerateImageFile[]
           language?: string
           prompt?: string
+          timestamps?: "segment" | "word"
         }) => Promise<GenerateTranscriptionResult>
         video: {
           create: (input: {
@@ -5255,6 +5265,7 @@ declare module "opencode:plugin" {
       job: {
         cancel: (input: {
           id: string
+          quiet?: boolean
         }) => Promise<void>
         list: (input?: {
           sessionID?: string
