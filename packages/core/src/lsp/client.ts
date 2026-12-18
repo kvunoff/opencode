@@ -544,7 +544,7 @@ export class Client {
       // The server registered diagnostics after the first check began; query pull now.
       this.cancelWaiter(uri, wait.waiter)
       const remaining = Math.max(1, timeoutMs - Math.max(0, Date.now() - startedAt))
-      return this.pull(uri, remaining, mode, this.opened.get(uri)?.version)
+      return this.pull(uri, remaining, mode, this.opened.get(uri)?.version ?? synced.version)
     } catch (error) {
       registration.cancel()
       this.cancelWaiter(uri, wait.waiter)
@@ -1339,11 +1339,13 @@ export class Client {
     }
   }
 
-  private async pull(uri: string, timeoutMs: number, mode: "document" | "full", version?: number) {
+  private async pull(uri: string, timeoutMs: number, mode: "document" | "full", version: number) {
+    const clearedAt = this.pullClearedAt(uri)
     const superseded = () => {
-      if (version === undefined) return undefined
       const open = this.opened.get(uri)
-      if (open?.version === version && open.stale !== true) return undefined
+      if (open?.version === version && open.stale !== true && this.pullClearedAt(uri) === clearedAt) {
+        return undefined
+      }
       return new Error("Document changed while waiting for diagnostics")
     }
     const stale = superseded()

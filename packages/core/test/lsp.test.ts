@@ -1888,6 +1888,52 @@ it.live("rejects an in-flight pull invalidated without closing the document", ()
   }),
 )
 
+it.live("rejects an in-flight pull after the document is closed and reopened", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const service = yield* Lsp.Service
+    const file = path.join(location.directory, "reopened-pull.fake")
+    const pullLog = path.join(location.directory, "reopened-pull.log")
+    yield* Effect.promise(() => fs.writeFile(file, "one"))
+    yield* service.transform((editor) =>
+      editor.set({
+        name: "fake-reopened-pull",
+        command: [
+          process.execPath,
+          path.resolve(import.meta.dir, "fixture/fake-lsp.mjs"),
+          "--pull",
+          "--delay-primary=200",
+          "--message=reopened pull diagnostic",
+          `--pull-log=${pullLog}`,
+        ],
+        extensions: [".fake"],
+      }),
+    )
+    const pending = yield* service.diagnostics({ file, text: "one", timeoutMs: 1000 }).pipe(
+      Effect.match({
+        onFailure: (error) => error,
+        onSuccess: () => undefined,
+      }),
+      Effect.forkChild,
+    )
+    let started = false
+    for (let attempt = 0; attempt < 100 && !started; attempt++) {
+      started = yield* Effect.promise(() =>
+        fs.readFile(pullLog, "utf8").then(
+          (text) => text.includes("primary"),
+          () => false,
+        ),
+      )
+      if (!started) yield* Effect.sleep("10 millis")
+    }
+    expect(started).toBe(true)
+    yield* service.invalidate(file)
+    yield* service.touch(file)
+    expect(yield* Fiber.join(pending)).toMatchObject({ message: "Document changed while waiting for diagnostics" })
+    expect(service.diagnosticsAll()[file]).toBeUndefined()
+  }),
+)
+
 it.live("keeps late secondary pull results in the cache", () =>
   Effect.gen(function* () {
     const location = yield* Location.Service
